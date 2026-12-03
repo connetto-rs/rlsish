@@ -319,4 +319,84 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn a_stated_capability_list_settles_the_cap() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+            GRANT SELECT ON docs TO app;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
+            CREATE POLICY cap ON docs AS RESTRICTIVE
+                USING ('docs:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                    .expect("a caller setting"),
+                SessionSetting::value(
+                    "app.bot_list",
+                    SettingValue::Set {
+                        element: DataType::Text,
+                        packing: SetPacking::Delimited(",".into()),
+                    },
+                )
+                .expect("a set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let docs = table(&database, "docs");
+        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
+        let request = |list: &str| Request {
+            role: "app".into(),
+            settings: BTreeMap::from([
+                ("app.user_id".into(), "bob".into()),
+                ("app.bot_list".into(), list.into()),
+            ]),
+        };
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("owner".into(), Some("bob".into())),
+        ]
+        .into_iter()
+        .collect();
+        for (list, holds) in [
+            ("docs:read", true),
+            ("notes:read,docs:read", true),
+            ("notes:read", false),
+            ("", false),
+        ] {
+            let expected = if holds {
+                "((owner = current_setting('app.user_id', true))) AND true"
+            } else {
+                "false"
+            };
+            assert_eq!(
+                rule.settled(&database, &deployment, docs, &request(list))
+                    .expect("the rule settles"),
+                condition(expected),
+                "{list:?}"
+            );
+            let answer = crate::judge(
+                &database,
+                &deployment,
+                docs,
+                Statement::Select { columns: &["id"] },
+                &request(list),
+                Some(&row),
+                None,
+            )
+            .expect("the row is judged");
+            let expected = if holds {
+                crate::Answer::Allowed
+            } else {
+                crate::Answer::Filtered
+            };
+            assert_eq!(answer, expected, "{list:?}");
+        }
+    }
 }
