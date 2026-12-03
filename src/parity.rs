@@ -116,9 +116,6 @@ pub enum ParityError {
     /// rlsish could not render a residual.
     #[error(transparent)]
     Rlsish(#[from] crate::Error),
-    /// The case's schema does not parse.
-    #[error("the case schema does not parse: {0}")]
-    Schema(String),
 }
 
 /// Answer `probes` of `case` under `deployment`, `connection` reaching the
@@ -660,6 +657,16 @@ pub struct Uncovered {
     pub table: String,
 }
 
+/// rlsish's check of one case's reads against the rows its deletions flip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flips {
+    /// Why rlsish refuses part of the schema, as [`Replay::refusal`] says it,
+    /// absent when it judges every table the case declares.
+    pub refusal: Option<String>,
+    /// Every change in a caller's view that no read concerns.
+    pub uncovered: Vec<Uncovered>,
+}
+
 /// What one caller sees in one table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
@@ -687,23 +694,39 @@ struct Watcher<'s> {
 /// it, so the deletions cover inserts as well. `connection` must reach the
 /// case's seeded database as a superuser.
 ///
+/// A schema that does not parse, or a declared name that is no table, is
+/// [`Flips::refusal`] as [`replay`] reports it, and the tables rlsish judges
+/// are still checked. A caller acting as a role the schema does not declare
+/// is skipped, as `replay` answers its probes [`ParityAnswer::Error`].
+///
 /// # Errors
 ///
-/// Returns a [`ParityError`] when the schema does not parse, rlsish cannot
-/// list a table's reads, or the database refuses a query the check needs.
+/// Returns a [`ParityError`] when rlsish cannot list a table's reads for a
+/// declared role, or the database refuses a query the check needs.
 pub fn flips(
     case: &Case,
     deployment: &Deployment,
     connection: &mut PgConnection,
-) -> Result<Vec<Uncovered>, ParityError> {
-    let schema = ParserDB::parse::<PostgreSqlDialect>(&case.schema)
-        .map_err(|error| ParityError::Schema(error.to_string()))?;
-    let declared: Vec<&<ParserDB as DatabaseLike>::Table> = case
-        .config
-        .tables
-        .iter()
-        .filter_map(|table| lookup(&schema, table))
-        .collect();
+) -> Result<Flips, ParityError> {
+    let schema = match ParserDB::parse::<PostgreSqlDialect>(&case.schema) {
+        Ok(schema) => schema,
+        Err(error) => {
+            return Ok(Flips {
+                refusal: Some(error.to_string()),
+                uncovered: Vec::new(),
+            });
+        }
+    };
+    let mut refusal = None;
+    let mut declared: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
+    for table in &case.config.tables {
+        match lookup(&schema, table) {
+            Some(found) => declared.push(found),
+            None => {
+                refusal.get_or_insert_with(|| refused(table));
+            }
+        }
+    }
     let watchers = watchers(case, &schema, &declared)?;
     let mut read: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
     for each in watchers
@@ -778,11 +801,11 @@ pub fn flips(
             }
         }
     }
-    Ok(uncovered)
+    Ok(Flips { refusal, uncovered })
 }
 
-/// The callers of `case`, each with the reads the `SELECT` policies of every
-/// table of `declared` make for it.
+/// The callers of `case` acting as a role `schema` declares, each with the
+/// reads the `SELECT` policies of every table of `declared` make for it.
 fn watchers<'s>(
     case: &'s Case,
     schema: &'s ParserDB,
@@ -791,6 +814,7 @@ fn watchers<'s>(
     case.config
         .callers
         .iter()
+        .filter(|caller| schema.role(&caller.role).is_some())
         .map(|caller| {
             let reads = declared
                 .iter()

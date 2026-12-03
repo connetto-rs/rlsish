@@ -143,9 +143,15 @@ fn every_fixture_agrees_with_postgres() {
                 contradiction.residual
             )
         }));
-        let uncovered = flips(case, &deployment, &mut database.connection)
+        let flips = flips(case, &deployment, &mut database.connection)
             .unwrap_or_else(|error| panic!("{}: {error}", case.name));
-        failures.extend(uncovered.iter().map(|uncovered| {
+        if flips.refusal != replay.refusal {
+            failures.push(format!(
+                "{}: flips refuses {:?} where replay refuses {:?}",
+                case.name, flips.refusal, replay.refusal
+            ));
+        }
+        failures.extend(flips.uncovered.iter().map(|uncovered| {
             format!(
                 "{}: deleting {} from {} changes what {} sees in {}, and no read concerns it",
                 case.name,
@@ -158,4 +164,40 @@ fn every_fixture_agrees_with_postgres() {
     }
     println!("{probes} probes, {settled} settled without PostgreSQL");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
+fn flips_refuses_what_replay_refuses() {
+    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
+    let fixture = fixtures()
+        .next()
+        .expect("an embedded fixture")
+        .expect("the embedded fixture loads");
+    let case = &fixture.case;
+    let deployment = case
+        .config
+        .deployment()
+        .expect("the case declares its deployment");
+    let mut database = Database::create(&url, case);
+    let whole = flips(case, &deployment, &mut database.connection).expect("checking the case");
+    assert_eq!(whole.refusal, None);
+
+    let mut unparsable = case.clone();
+    unparsable.schema = "CREATE TABLE (".into();
+    let refused =
+        flips(&unparsable, &deployment, &mut database.connection).expect("refusing the case");
+    let replayed =
+        replay(&unparsable, &deployment, [], &mut database.connection).expect("replaying the case");
+    assert!(refused.refusal.is_some());
+    assert_eq!(refused.refusal, replayed.refusal);
+    assert_eq!(refused.uncovered, Vec::new());
+
+    let mut stranger = case.clone();
+    let mut caller = stranger.config.callers[0].clone();
+    caller.role = "rlsish_undeclared".into();
+    stranger.config.callers.push(caller);
+    let skipped = flips(&stranger, &deployment, &mut database.connection)
+        .expect("checking the case without the undeclared caller");
+    assert_eq!(skipped, whole);
 }
