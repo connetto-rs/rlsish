@@ -12,10 +12,10 @@ use core::{mem, ops::ControlFlow, ptr};
 use sql_traits::prelude::*;
 use sqlparser::{
     ast::{
-        BinaryOperator, Expr, FunctionArguments, FunctionSecurity, GroupByExpr, Ident, InTarget,
-        JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
-        SetExpr, Statement as SqlStatement, TableFactor, TableWithJoins, Value, Visit, Visitor,
-        visit_expressions, visit_expressions_mut,
+        BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+        FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
+        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
+        TableWithJoins, Value, Visit, Visitor, visit_expressions, visit_expressions_mut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -142,6 +142,76 @@ pub fn reads<'db, DB: DatabaseLike>(
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Vec<Read>, Error> {
+    let walk = walked(database, table, statement, role)?;
+    let mut distinct: Vec<Read> = Vec::with_capacity(walk.reads.len());
+    for read in walk.reads {
+        if !distinct.contains(&read) {
+            distinct.push(read);
+        }
+    }
+    Ok(distinct)
+}
+
+/// The request settings a statement's policies on `table` read when `role`
+/// runs it, through the helpers they call and the policies of every table
+/// they read, as [`reads`] walks them.
+///
+/// # Errors
+///
+/// Returns an [`Error`] where [`reads`] does.
+pub fn settings<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Result<Settings, Error> {
+    let walk = walked(database, table, statement, role)?;
+    Ok(Settings {
+        named: walk.settings,
+        every: walk.every_setting,
+    })
+}
+
+/// The request settings a statement's policies read, the answer to
+/// [`settings`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    named: BTreeSet<String>,
+    every: bool,
+}
+
+impl Settings {
+    /// Each setting read by a name written in place, ASCII-lowercased as
+    /// PostgreSQL compares setting names.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        self.named.iter().map(String::as_str)
+    }
+
+    /// Whether some read names its setting by a computed name, or sits in a
+    /// body rlsish does not read through, so that any setting may matter.
+    #[must_use]
+    pub const fn every(&self) -> bool {
+        self.every
+    }
+
+    /// Whether the policies' answer may depend on `setting`.
+    #[must_use]
+    pub fn reads(&self, setting: &str) -> bool {
+        self.every
+            || self
+                .named
+                .iter()
+                .any(|named| named.eq_ignore_ascii_case(setting))
+    }
+}
+
+/// Walks the gates a statement on `table` passes for `role`.
+fn walked<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &'db DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Result<Walk<'db, DB>, Error> {
     let role = database
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
@@ -150,6 +220,8 @@ pub fn reads<'db, DB: DatabaseLike>(
         reads: Vec::new(),
         tables: vec![table],
         functions: Vec::new(),
+        settings: BTreeSet::new(),
+        every_setting: false,
     };
     let scope = Scope {
         reader: ActingRole::Declared(role),
@@ -166,13 +238,7 @@ pub fn reads<'db, DB: DatabaseLike>(
             walk.expression(term.expression().expression(), scope)?;
         }
     }
-    let mut distinct: Vec<Read> = Vec::with_capacity(walk.reads.len());
-    for read in walk.reads {
-        if !distinct.contains(&read) {
-            distinct.push(read);
-        }
-    }
-    Ok(distinct)
+    Ok(walk)
 }
 
 /// Who reads a table's rows where the walk stands, and what `current_user`
@@ -208,6 +274,10 @@ struct Walk<'db, DB: DatabaseLike> {
     tables: Vec<&'db DB::Table>,
     /// Helpers whose bodies the walk reads, which it does not enter again.
     functions: Vec<&'db DB::Function>,
+    /// The settings read by a name written in place, lowercased.
+    settings: BTreeSet<String>,
+    /// Whether some setting read or helper body leaves the setting unnamed.
+    every_setting: bool,
 }
 
 /// One relation a `FROM` clause names, as its columns are told apart.
@@ -455,6 +525,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             .language()
             .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
         {
+            self.every_setting = true;
             for called in function.referenced_functions(self.database)? {
                 self.function(called, scope)?;
             }
@@ -473,6 +544,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                 .try_for_each(|query| self.query(query, scope));
         }
         let Some(text) = function.body() else {
+            self.every_setting = true;
             return Ok(());
         };
         for statement in Parser::parse_sql(&PostgreSqlDialect {}, text)? {
@@ -711,6 +783,7 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
     }
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        self.walk.setting(expression);
         if let Expr::Function(call) = expression
             && !acting_role_read(expression)
             && let Err(error) = self.walk.call(call, self.scope)
@@ -727,6 +800,65 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
             return ControlFlow::Break(error);
         }
         ControlFlow::Continue(())
+    }
+}
+
+impl<DB: DatabaseLike> Walk<'_, DB> {
+    /// Records the setting `expression` reads when it calls
+    /// `current_setting`, lowercased, or every setting when the name is not
+    /// written in place.
+    fn setting(&mut self, expression: &Expr) {
+        let Expr::Function(function) = expression else {
+            return;
+        };
+        let called = match function.name.0.as_slice() {
+            [name] => name,
+            [schema, name]
+                if schema
+                    .as_ident()
+                    .is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_catalog")) =>
+            {
+                name
+            }
+            _ => return,
+        };
+        if !called
+            .as_ident()
+            .is_some_and(|name| name.value.eq_ignore_ascii_case("current_setting"))
+        {
+            return;
+        }
+        let name = match &function.args {
+            FunctionArguments::List(list) => match list.args.first() {
+                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(name))) => literal(name),
+                _ => None,
+            },
+            _ => None,
+        };
+        match name {
+            Some(name) => {
+                self.settings.insert(name.to_ascii_lowercase());
+            }
+            None => self.every_setting = true,
+        }
+    }
+}
+
+/// The text of a string literal, bare or cast to `text`.
+fn literal(expression: &Expr) -> Option<&str> {
+    match expression {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        Expr::Cast {
+            expr,
+            data_type: DataType::Text,
+            format: None,
+            ..
+        }
+        | Expr::Nested(expr) => literal(expr),
+        _ => None,
     }
 }
 
@@ -1072,6 +1204,8 @@ pub fn term<'db, DB: DatabaseLike>(
         reads: Vec::new(),
         tables: Vec::new(),
         functions: Vec::new(),
+        settings: BTreeSet::new(),
+        every_setting: false,
     };
     let scope = Scope {
         reader: ActingRole::Declared(role),
@@ -1702,5 +1836,56 @@ mod tests {
             term(&database, notes, &written, "outsider"),
             Err(Error::NotATerm(_))
         ));
+    }
+
+    #[test]
+    fn the_settings_a_table_depends_on_include_its_helpers_and_the_tables_it_reads() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE teams (id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
+             CREATE TABLE items (id INT PRIMARY KEY, team TEXT NOT NULL, owner TEXT NOT NULL);
+             CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE logs (id INT PRIMARY KEY, kind TEXT NOT NULL);
+             CREATE TABLE open_rows (id INT PRIMARY KEY);
+             CREATE FUNCTION subjects() RETURNS TEXT[] LANGUAGE sql STABLE
+                 AS $$ SELECT string_to_array(current_setting('app.subjects', true), ',') $$;
+             CREATE FUNCTION allowed() RETURNS BOOLEAN LANGUAGE plpgsql STABLE
+                 AS $$ BEGIN RETURN true; END $$;
+             ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE logs ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE open_rows ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY tenant ON teams USING (tenant = current_setting('app.tenant'::text, true));
+             CREATE POLICY own ON items USING (owner = current_setting('app.user_id', true)
+                 OR owner = ANY(subjects())
+                 OR team IN (SELECT id FROM teams));
+             CREATE POLICY helper ON notes USING (allowed());
+             CREATE POLICY named ON logs USING (current_setting(kind, true) IS NOT NULL);
+             CREATE POLICY open ON open_rows USING (true);
+             GRANT SELECT ON teams, items, notes, logs, open_rows TO app;
+             GRANT EXECUTE ON FUNCTION subjects(), allowed() TO app;",
+        )
+        .expect("the schema parses");
+        let read = |name: &str| {
+            settings(&database, table(&database, name), SELECT, "app").expect("the settings")
+        };
+        let items = read("items");
+        assert_eq!(
+            items.named().collect::<Vec<_>>(),
+            ["app.subjects", "app.tenant", "app.user_id"]
+        );
+        assert!(!items.every());
+        assert!(items.reads("app.subjects"));
+        assert!(!items.reads("app.other"));
+        for opaque in ["notes", "logs"] {
+            let opaque = read(opaque);
+            assert!(opaque.every());
+            assert!(opaque.reads("app.other"));
+        }
+        let open = read("open_rows");
+        assert_eq!(open.named().count(), 0);
+        assert!(!open.every());
+        assert!(!open.reads("app.user_id"));
     }
 }

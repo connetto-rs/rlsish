@@ -17,7 +17,7 @@ pub mod parity;
 pub use error::Error;
 pub use image::Image;
 pub use judge::{Answer, Statement, judge};
-pub use reads::{Read, Term, reads, term};
+pub use reads::{Read, Settings, Term, reads, settings, term};
 pub use request::Request;
 pub use residual::{Residual, ResidualGate, residual};
 pub use rule::{Rule, read_rule};
