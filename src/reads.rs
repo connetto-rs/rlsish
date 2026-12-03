@@ -701,7 +701,7 @@ fn cte_names<V: Visit>(node: &V) -> BTreeSet<String> {
 }
 
 /// Every top-level conjunct of `expression`.
-fn conjuncts<'e>(expression: &'e Expr, into: &mut Vec<&'e Expr>) {
+pub(crate) fn conjuncts<'e>(expression: &'e Expr, into: &mut Vec<&'e Expr>) {
     match expression {
         Expr::BinaryOp {
             left,
@@ -933,6 +933,8 @@ fn folded(name: &str, quoted: bool) -> String {
 pub struct Term<'db, DB: DatabaseLike> {
     member: Read<'db, DB>,
     pairs: Vec<(String, String)>,
+    role: &'db DB::Role,
+    conditions: Vec<Expr>,
 }
 
 impl<'db, DB: DatabaseLike> Term<'db, DB> {
@@ -948,6 +950,32 @@ impl<'db, DB: DatabaseLike> Term<'db, DB> {
     #[must_use]
     pub fn pairs(&self) -> &[(String, String)] {
         &self.pairs
+    }
+
+    /// Each condition of the member row that compares a member column with
+    /// a setting `deployment` declares, such as the caller or a set of
+    /// subjects, in the order the filter writes them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when a condition reads a setting in a way
+    /// `deployment` does not admit, or the schema cannot answer.
+    pub fn comparisons(
+        &self,
+        database: &'db DB,
+        deployment: &'db Deployment,
+    ) -> Result<Vec<SettingComparison<'db, DB>>, Error> {
+        let mut compared = Vec::new();
+        for condition in &self.conditions {
+            if let Some(comparison) = self
+                .member
+                .table
+                .setting_comparison(database, deployment, self.role, condition)?
+            {
+                compared.push(comparison);
+            }
+        }
+        Ok(compared)
     }
 }
 
@@ -1064,6 +1092,8 @@ pub fn term<'db, DB: DatabaseLike>(
             relevance: conjunction(&relevant),
         },
         pairs,
+        role,
+        conditions: relevant,
     })
 }
 
@@ -1383,5 +1413,70 @@ mod tests {
                 "{written}: {described:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_term_names_the_member_column_matched_against_the_request() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE members (team TEXT, user_id TEXT, kind TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON members, docs TO app;",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value(
+                    "app.user_id",
+                    SettingValue::Caller(sqlparser::ast::DataType::Text),
+                )
+                .expect("a caller setting"),
+                SessionSetting::value(
+                    "app.subjects",
+                    SettingValue::Set {
+                        element: sqlparser::ast::DataType::Text,
+                        packing: SetPacking::Delimited(",".into()),
+                    },
+                )
+                .expect("a set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let docs = table(&database, "docs");
+        let compared = |written: &str| -> Vec<(String, bool)> {
+            term(&database, docs, &filter(written), "app")
+                .expect("a membership filter")
+                .comparisons(&database, &deployment)
+                .expect("the member row is read")
+                .iter()
+                .map(|comparison| match comparison.operands() {
+                    ComparisonOperands::Caller { column, .. } => {
+                        (column.column_name().into(), true)
+                    }
+                    ComparisonOperands::Set { column, .. } => (column.column_name().into(), false),
+                    other => panic!("unexpected comparison {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            compared(
+                "EXISTS (SELECT 1 FROM members m WHERE m.team = docs.team \
+                 AND m.user_id = current_setting('app.user_id', true) AND m.kind = 'staff')"
+            ),
+            [("user_id".into(), true)]
+        );
+        assert_eq!(
+            compared(
+                "team IN (SELECT team FROM members \
+                 WHERE user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))"
+            ),
+            [("user_id".into(), false)]
+        );
+        assert_eq!(
+            compared("team IN (SELECT team FROM members WHERE kind = 'staff')"),
+            []
+        );
     }
 }

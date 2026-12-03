@@ -1,6 +1,6 @@
 use alloc::string::String;
 
-use sql_traits::errors::{LookupError, RowSecurityError};
+use sql_traits::errors::{HelperSetError, LookupError, RowSecurityError};
 
 /// Why rlsish could not answer.
 #[derive(Debug, thiserror::Error)]
@@ -36,4 +36,8 @@ pub enum Error {
     /// An expression is no membership filter rlsish describes.
     #[error("not a membership filter: {0}")]
     NotATerm(&'static str),
+    /// A condition compares a column with a request setting the deployment
+    /// cannot answer it for.
+    #[error(transparent)]
+    Comparison(#[from] HelperSetError),
 }

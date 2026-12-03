@@ -6,6 +6,7 @@ use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 use crate::{
     Error, Image, Request, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parse, predicate, truth},
+    reads::conjuncts,
 };
 
 /// What a table's row policies let a read see, as one condition over the
@@ -86,6 +87,42 @@ impl Rule {
             })
         })?;
         Ok(Self::Condition(Box::new(settled)))
+    }
+
+    /// Each condition every row the rule admits must meet that compares a
+    /// column of `table` with a setting `deployment` declares, such as the
+    /// caller or a set of subjects, read as `role` reads it. A comparison
+    /// inside an `OR` binds no row and is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the role is not declared, a condition reads
+    /// a setting in a way `deployment` does not admit, or the schema cannot
+    /// answer.
+    pub fn comparisons<'db, DB: DatabaseLike>(
+        &self,
+        database: &'db DB,
+        deployment: &'db Deployment,
+        table: &'db DB::Table,
+        role: &str,
+    ) -> Result<Vec<SettingComparison<'db, DB>>, Error> {
+        let Self::Condition(condition) = self else {
+            return Ok(Vec::new());
+        };
+        let role = database
+            .role(role)
+            .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+        let mut written = Vec::new();
+        conjuncts(condition, &mut written);
+        let mut compared = Vec::new();
+        for conjunct in written {
+            if let Some(comparison) =
+                table.setting_comparison(database, deployment, role, conjunct)?
+            {
+                compared.push(comparison);
+            }
+        }
+        Ok(compared)
     }
 }
 
@@ -218,6 +255,68 @@ mod tests {
         assert_eq!(
             settled(&kind("guest")),
             condition("((false OR owner = current_setting('app.user_id', true))) AND (id > 0)")
+        );
+    }
+
+    #[test]
+    fn a_rule_names_the_columns_it_requires_to_match_the_request() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, team TEXT);
+            GRANT SELECT ON docs TO app;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
+            CREATE POLICY teams ON docs AS RESTRICTIVE
+                USING (team = ANY(string_to_array(current_setting('app.subjects', true), ',')));",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                    .expect("a caller setting"),
+                SessionSetting::value(
+                    "app.subjects",
+                    SettingValue::Set {
+                        element: DataType::Text,
+                        packing: SetPacking::Delimited(",".into()),
+                    },
+                )
+                .expect("a set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let docs = table(&database, "docs");
+        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
+        let compared: Vec<(String, bool)> = rule
+            .comparisons(&database, &deployment, docs, "app")
+            .expect("the rule is read")
+            .iter()
+            .map(|comparison| match comparison.operands() {
+                ComparisonOperands::Caller { column, .. } => (column.column_name().into(), true),
+                ComparisonOperands::Set { column, .. } => (column.column_name().into(), false),
+                other => panic!("unexpected comparison {other:?}"),
+            })
+            .collect();
+        assert_eq!(compared, [("owner".into(), true), ("team".into(), false)]);
+    }
+
+    #[test]
+    fn a_comparison_one_policy_of_several_writes_is_not_required() {
+        let database = database();
+        let docs = table(&database, "docs");
+        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
+        assert!(
+            rule.comparisons(&database, &deployment(), docs, "app")
+                .expect("the rule is read")
+                .is_empty()
+        );
+        assert!(
+            Rule::Exempt
+                .comparisons(&database, &deployment(), docs, "app")
+                .expect("the rule is read")
+                .is_empty()
         );
     }
 }
