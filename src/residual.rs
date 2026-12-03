@@ -47,13 +47,18 @@ impl Residual {
             Self::Raised(sqlstate) => Answer::Raised(sqlstate.clone()),
             Self::Gates(gates) => {
                 assert_eq!(gates.len(), passes.len(), "every gate needs its answer");
-                match gates.iter().zip(passes).find(|(_, passes)| !**passes) {
-                    None => Answer::Allowed,
-                    Some((gate, _)) if gate.raises => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
-                    Some(_) => Answer::Filtered,
-                }
+                gated(gates, passes.iter().copied())
             }
         }
+    }
+}
+
+/// The answer once PostgreSQL answered each of `gates` in order.
+pub(crate) fn gated(gates: &[ResidualGate], passes: impl IntoIterator<Item = bool>) -> Answer {
+    match gates.iter().zip(passes).find(|(_, passes)| !*passes) {
+        None => Answer::Allowed,
+        Some((gate, _)) if gate.raises => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+        Some(_) => Answer::Filtered,
     }
 }
 
@@ -85,6 +90,29 @@ pub fn residual<DB: DatabaseLike>(
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Residual, Error> {
+    rendered(
+        database,
+        table,
+        statement,
+        role,
+        |predicate, relation, alias| {
+            Ok(format!(
+                "SELECT COALESCE(({predicate}), false) FROM (SELECT (CAST($1 AS {relation})).*) AS {alias}"
+            ))
+        },
+    )
+}
+
+/// The policies `statement` on `table` runs when `role` acts, each gate's
+/// statement rendered by `render` from its predicate, the table's relation
+/// and the alias the predicate reads the row's columns under.
+pub(crate) fn rendered<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+    mut render: impl FnMut(String, &str, &str) -> Result<String, Error>,
+) -> Result<Residual, Error> {
     let role = database
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
@@ -99,21 +127,18 @@ pub fn residual<DB: DatabaseLike>(
         RowSecurity::Gated(gates) => gates,
     };
     let name = quote_identifier(&table.stored_table_name());
-    let schema = table
-        .stored_table_schema()
-        .map(|schema| format!("{}.", quote_identifier(&schema)))
-        .unwrap_or_default();
-    let mut residual: Vec<ResidualGate> = gates
-        .iter()
-        .map(|gate| ResidualGate {
+    let relation = match table.stored_table_schema() {
+        Some(schema) => format!("{}.{name}", quote_identifier(&schema)),
+        None => name.clone(),
+    };
+    let mut residual = Vec::with_capacity(gates.len());
+    for gate in &gates {
+        residual.push(ResidualGate {
             resulting: gate.row() != RowVersion::Existing,
             raises: gate.failure() == GateFailure::Raise,
-            sql: format!(
-                "SELECT COALESCE(({}), false) FROM (SELECT (CAST($1 AS {schema}{name})).*) AS {name}",
-                predicate(gate),
-            ),
-        })
-        .collect();
+            sql: render(predicate(gate), &relation, &name)?,
+        });
+    }
     residual.sort_by_key(|gate| gate.raises);
     Ok(Residual::Gates(residual))
 }

@@ -8,7 +8,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use diesel::{connection::SimpleConnection, pg::PgConnection, prelude::*};
-use rlsish::parity::{Probe, flips, replay};
+use rlsish::parity::{Probe, flips, replay, sets};
 use sql_traits::parity::{Case, Engine, fixtures, identifier};
 use sqlparser::{
     ast::Statement as SqlStatement, dialect::PostgreSqlDialect, parser::Parser as SqlParser,
@@ -108,7 +108,7 @@ impl Drop for Database {
 fn every_fixture_agrees_with_postgres() {
     let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let mut failures = Vec::new();
-    let (mut probes, mut settled) = (0, 0);
+    let (mut probes, mut settled, mut compared) = (0, 0, 0);
     for fixture in fixtures() {
         let fixture = fixture.expect("the embedded fixture loads");
         let case = &fixture.case;
@@ -161,8 +161,24 @@ fn every_fixture_agrees_with_postgres() {
                 uncovered.table
             )
         }));
+        let comparison = sets(case, &mut database.connection)
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+        compared += comparison.compared;
+        failures.extend(comparison.mismatches.iter().map(|mismatch| {
+            format!(
+                "{}: {} on {} row {} answers {:?} in a set and {:?} alone",
+                case.name,
+                mismatch.caller,
+                mismatch.table,
+                mismatch.row,
+                mismatch.set,
+                mismatch.alone
+            )
+        }));
     }
-    println!("{probes} probes, {settled} settled without PostgreSQL");
+    println!(
+        "{probes} probes, {settled} settled without PostgreSQL, {compared} set answers compared"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

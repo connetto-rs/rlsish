@@ -14,8 +14,8 @@ use diesel::{
     connection::SimpleConnection,
     pg::PgConnection,
     prelude::*,
-    result::Error as DieselError,
-    sql_types::{Bool, Jsonb, Text},
+    result::{DatabaseErrorInformation, Error as DieselError},
+    sql_types::{Array, Bool, Jsonb, Nullable, Text},
 };
 use serde_json::Value;
 use sql_traits::{
@@ -28,7 +28,7 @@ use sql_traits::{
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{
-    Answer, Image, Read, Request, Residual, ResidualGate, Statement,
+    Answer, Image, Read, Request, Residual, ResidualGate, SetGates, SetResidual, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE},
     reads,
 };
@@ -634,9 +634,7 @@ fn run(
     match passes {
         Ok(passes) => Ok(Some(Outcome::local(residual.answer(&passes), table))),
         Err(DieselError::DatabaseError(_, information)) => Ok(Some(Outcome::Raised {
-            sqlstate: information
-                .sqlstate()
-                .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned()),
+            sqlstate: sqlstate(information.as_ref()),
             message: information.message().to_owned(),
         })),
         Err(error) => Err(error),
@@ -904,4 +902,189 @@ fn qualified(table: &<ParserDB as DatabaseLike>::Table) -> String {
         Some(schema) => format!("{}.{name}", identifier(&schema)),
         None => name,
     }
+}
+
+/// A caller one set statement answers otherwise than its own residual does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetMismatch {
+    /// The caller.
+    pub caller: String,
+    /// The table read.
+    pub table: String,
+    /// The row as `to_jsonb` spells it.
+    pub row: String,
+    /// The set statement's answer.
+    pub set: Answer,
+    /// The caller's own residual's answer.
+    pub alone: Answer,
+}
+
+/// How one case's set statements compare with its per-caller residuals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetComparison {
+    /// How many caller answers a set statement gave and a residual also gave.
+    pub compared: usize,
+    /// Every caller whose two answers differ.
+    pub mismatches: Vec<SetMismatch>,
+}
+
+/// Compares, for every seeded row of every declared table, each caller's
+/// answer to a `SELECT` from one [`set_residual`](crate::set_residual)
+/// statement per group of callers with its own [`residual`](crate::residual).
+///
+/// A group whose statement errors is left to the per-caller statements and
+/// is not compared when a member's own statement raises. Otherwise each
+/// member counts as a mismatch answered by the error's SQLSTATE.
+///
+/// # Errors
+///
+/// Returns a [`ParityError`] when rlsish cannot answer the schema or
+/// PostgreSQL fails outside a statement under test.
+pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison, ParityError> {
+    let mut comparison = SetComparison::default();
+    let Ok(schema) = ParserDB::parse::<PostgreSqlDialect>(&case.schema) else {
+        return Ok(comparison);
+    };
+    for declared in &case.config.tables {
+        let Some(table) = lookup(&schema, declared) else {
+            continue;
+        };
+        let columns: Vec<String> = table
+            .columns(&schema)
+            .map_err(crate::Error::from)?
+            .map(|column| column.stored_column_name().into_owned())
+            .collect();
+        let read: Vec<&str> = declared.columns.iter().map(String::as_str).collect();
+        let statement = Statement::Select { columns: &read };
+        let relation = identifier(&declared.name);
+        let seeded = rows(connection, &declared.name)?;
+        let mut roles: Vec<&str> = case
+            .config
+            .callers
+            .iter()
+            .filter(|caller| schema.role(&caller.role).is_some())
+            .map(|caller| caller.role.as_str())
+            .collect();
+        roles.sort_unstable();
+        roles.dedup();
+        for role in roles {
+            let callers: Vec<_> = case
+                .config
+                .callers
+                .iter()
+                .filter(|caller| caller.role == role)
+                .collect();
+            let requests: Vec<Request> = callers
+                .iter()
+                .map(|caller| Request {
+                    role: caller.role.clone(),
+                    settings: caller.settings.clone(),
+                })
+                .collect();
+            let residual = crate::residual(&schema, table, statement, role)?;
+            let SetResidual::Gates(set) = crate::set_residual(&schema, table, statement, role)?
+            else {
+                continue;
+            };
+            for row in &seeded {
+                let literal = ResidualGate::row(
+                    &schema,
+                    table,
+                    &image(connection, &relation, &columns, row)?,
+                )?;
+                let rows = [Some(literal.clone()), None];
+                let mut alone = Vec::with_capacity(requests.len());
+                for request in &requests {
+                    alone.push(
+                        run(connection, &residual, request, &rows, &declared.name)?
+                            .map(|outcome| outcome.judged()),
+                    );
+                }
+                for group in set.groups(&requests) {
+                    let members: Vec<&Request> =
+                        group.iter().map(|position| &requests[*position]).collect();
+                    let answers = match run_set(connection, &set, &members, &literal)? {
+                        Ok(answers) => answers,
+                        // A member whose own statement raises raises the group's too.
+                        Err(_)
+                            if group.iter().any(|position| {
+                                matches!(alone[*position], Some(Answer::Raised(_)))
+                            }) =>
+                        {
+                            continue;
+                        }
+                        Err(sqlstate) => vec![Answer::Raised(sqlstate); group.len()],
+                    };
+                    for (position, answer) in group.iter().zip(answers) {
+                        let Some(own) = &alone[*position] else {
+                            continue;
+                        };
+                        comparison.compared += 1;
+                        if *own != answer {
+                            comparison.mismatches.push(SetMismatch {
+                                caller: callers[*position].name.clone(),
+                                table: declared.name.clone(),
+                                row: row.to_string(),
+                                set: answer,
+                                alone: own.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(comparison)
+}
+
+/// What one set statement per gate answers for `requests`, which share a
+/// group, the row bound as `row`, or the SQLSTATE a statement raises.
+fn run_set(
+    connection: &mut PgConnection,
+    set: &SetGates,
+    requests: &[&Request],
+    row: &str,
+) -> Result<Result<Vec<Answer>, String>, DieselError> {
+    let Some(first) = requests.first() else {
+        return Ok(Ok(Vec::new()));
+    };
+    let bindings = set.bindings(requests);
+    connection.batch_execute("BEGIN")?;
+    let passes = (|| {
+        connection.batch_execute(&format!("SET LOCAL ROLE {}", identifier(&first.role)))?;
+        for (name, value) in set.shared(first) {
+            diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
+        }
+        let mut passes = Vec::with_capacity(set.gates().len());
+        for gate in set.gates() {
+            // The gate is SQL rlsish renders from the schema at runtime.
+            let mut query = diesel::sql_query(gate.sql.as_str())
+                .into_boxed()
+                .bind::<Text, _>(row);
+            for array in &bindings {
+                query = query.bind::<Array<Nullable<Text>>, _>(array.clone());
+            }
+            passes.push(
+                query
+                    .load::<Pass>(connection)?
+                    .into_iter()
+                    .map(|pass| pass.passes)
+                    .collect(),
+            );
+        }
+        Ok::<_, DieselError>(passes)
+    })();
+    connection.batch_execute("ROLLBACK")?;
+    match passes {
+        Ok(passes) => Ok(Ok(set.answers(&passes))),
+        Err(DieselError::DatabaseError(_, information)) => Ok(Err(sqlstate(information.as_ref()))),
+        Err(error) => Err(error),
+    }
+}
+
+/// The SQLSTATE of a PostgreSQL error, `XX000` where it names none.
+fn sqlstate(information: &dyn DatabaseErrorInformation) -> String {
+    information
+        .sqlstate()
+        .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned())
 }
