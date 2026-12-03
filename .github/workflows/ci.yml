@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: sudo apt-get install -y libpq-dev
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --release --locked --all-targets -- -D warnings
+      - run: cargo +stable clippy --release --locked --lib --no-default-features -- -D warnings
+      - run: cargo +stable doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo +stable test --release --locked --lib
+      - run: cargo +stable test --release --locked --doc
+
+  no_std:
+    name: no_std build (thumbv7em-none-eabi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabi
+      - run: cargo +stable build --release --locked --lib --no-default-features --target thumbv7em-none-eabi
+
+  fixtures:
+    name: Fixtures against PostgreSQL 18
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RLSISH_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: sudo apt-get install -y libpq-dev
+      - run: cargo +stable test --release --locked --test fixtures -- --ignored --nocapture

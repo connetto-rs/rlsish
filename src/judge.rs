@@ -1,0 +1,278 @@
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::{fmt::Write, ops::ControlFlow};
+
+use sql_traits::prelude::*;
+use sqlparser::{
+    ast::{Expr, FunctionArguments, Value, visit_expressions_mut},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
+
+use crate::{Error, Image, Request};
+
+pub(crate) const INSUFFICIENT_PRIVILEGE: &str = "42501";
+pub(crate) const INFINITE_RECURSION: &str = "42P17";
+
+/// A statement on one row of a table, with the columns it reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Statement<'a> {
+    /// `SELECT` of `columns`.
+    Select {
+        /// The columns read.
+        columns: &'a [&'a str],
+    },
+    /// `SELECT ... FOR UPDATE` of `columns`, or another locking read.
+    SelectLocking {
+        /// The columns read.
+        columns: &'a [&'a str],
+    },
+    /// `INSERT` of `columns`.
+    Insert {
+        /// The columns given a value.
+        columns: &'a [&'a str],
+    },
+    /// `UPDATE` setting `sets` and reading `reads` in `WHERE`, `SET` or `RETURNING`.
+    Update {
+        /// The columns read.
+        reads: &'a [&'a str],
+        /// The columns set.
+        sets: &'a [&'a str],
+    },
+    /// `DELETE` reading `reads` in `WHERE` or `RETURNING`.
+    Delete {
+        /// The columns read.
+        reads: &'a [&'a str],
+    },
+}
+
+impl Statement<'_> {
+    pub(crate) fn row_statement(self) -> RowStatement {
+        match self {
+            Self::Select { .. } => RowStatement::Select,
+            Self::SelectLocking { .. } => RowStatement::SelectLocking,
+            Self::Insert { .. } => RowStatement::Insert { returning: false },
+            Self::Update { reads, .. } => RowStatement::Update {
+                reads: !reads.is_empty(),
+            },
+            Self::Delete { reads } => RowStatement::Delete {
+                reads: !reads.is_empty(),
+            },
+        }
+    }
+
+    /// Whether `role` holds every privilege the statement needs on `table`.
+    pub(crate) fn privileged<DB: DatabaseLike>(
+        self,
+        database: &DB,
+        table: &DB::Table,
+        role: &DB::Role,
+    ) -> Result<bool, Error> {
+        let held = table.privileges(role, database)?;
+        let all = |privilege: &ColumnPrivilege<&DB::Column>, columns: &[&str]| {
+            columns.iter().try_fold(true, |all, name| {
+                let column = table
+                    .column(name, database, IdentifierCase::AsWritten)?
+                    .ok_or_else(|| Error::UnknownColumn((*name).into()))?;
+                Ok::<_, Error>(all && privilege.on_column(column))
+            })
+        };
+        Ok(match self {
+            Self::Select { columns } => all(&held.select, columns)?,
+            Self::SelectLocking { columns } => {
+                all(&held.select, columns)? && held.update.on_any_column()
+            }
+            Self::Insert { columns } => all(&held.insert, columns)?,
+            Self::Update { reads, sets } => all(&held.select, reads)? && all(&held.update, sets)?,
+            Self::Delete { reads } => held.delete && all(&held.select, reads)?,
+        })
+    }
+}
+
+/// What a statement does to one row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The read returns the row, or the write changes it.
+    Allowed,
+    /// The read leaves the row out, or the write leaves it alone.
+    Filtered,
+    /// The statement aborts with this SQLSTATE.
+    Raised(String),
+    /// The row alone does not settle a policy, so PostgreSQL answers through
+    /// [`residual`](crate::residual).
+    Undecided,
+}
+
+/// What `statement` does to one row of `table` when `request` runs it.
+///
+/// `existing` is the row before the statement, which reads, updates and
+/// deletes judge, and `resulting` the row it writes, which inserts and updates
+/// judge. Privileges and exemptions settle exactly. A policy settles when the
+/// row and the request alone fix its value, its subqueries and the helpers the
+/// evaluator does not see through leaving it [`Answer::Undecided`].
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the schema cannot answer, the role is not
+/// declared, or a gate reads a row version not supplied.
+pub fn judge<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    request: &Request,
+    existing: Option<&Image>,
+    resulting: Option<&Image>,
+) -> Result<Answer, Error> {
+    let role = database
+        .role(&request.role)
+        .ok_or_else(|| Error::UndeclaredRole(request.role.clone()))?;
+    if !statement.privileged(database, table, role)? {
+        return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into()));
+    }
+    let gates = match table.row_security(statement.row_statement(), role, database)? {
+        RowSecurity::Exempt(_) => return Ok(Answer::Allowed),
+        RowSecurity::InfiniteRecursion { .. } => {
+            return Ok(Answer::Raised(INFINITE_RECURSION.into()));
+        }
+        RowSecurity::Gated(gates) => gates,
+    };
+    for failure in [GateFailure::Filter, GateFailure::Raise] {
+        let mut truths = Vec::new();
+        for gate in gates.iter().filter(|gate| gate.failure() == failure) {
+            let image = match gate.row() {
+                RowVersion::Existing => existing.ok_or(Error::MissingImage("existing"))?,
+                RowVersion::Inserted | RowVersion::Updated => {
+                    resulting.ok_or(Error::MissingImage("resulting"))?
+                }
+            };
+            truths.push(truth(
+                database,
+                deployment,
+                table,
+                &predicate(gate),
+                request,
+                image,
+            )?);
+        }
+        let calm = truths.iter().all(|truth| truth.raising == Raising::Never);
+        if calm && truths.iter().any(|truth| !truth.outcomes.truth) {
+            return Ok(match failure {
+                GateFailure::Filter => Answer::Filtered,
+                GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+            });
+        }
+        if !calm || truths.iter().any(|truth| truth.outcomes != Outcomes::TRUE) {
+            return Ok(Answer::Undecided);
+        }
+    }
+    Ok(Answer::Allowed)
+}
+
+/// A gate's policies composed as PostgreSQL applies them, the permissive ones
+/// under `OR`, the restrictive ones under `AND` onto that, and nothing
+/// permitted without a permissive one.
+pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
+    if gate.permissive().is_empty() {
+        return "false".into();
+    }
+    let permissive: Vec<String> = gate
+        .permissive()
+        .iter()
+        .map(|term| format!("({})", term.expression().expression()))
+        .collect();
+    let mut predicate = format!("({})", permissive.join(" OR "));
+    for term in gate.restrictive() {
+        let _ = write!(predicate, " AND ({})", term.expression().expression());
+    }
+    predicate
+}
+
+/// What `predicate` can evaluate to on the row `image` holds, read by `request`.
+fn truth<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    predicate: &str,
+    request: &Request,
+    image: &Image,
+) -> Result<ExpressionTruth, Error> {
+    let mut expression = parse(predicate)?;
+    let _ = visit_expressions_mut(&mut expression, |expression| {
+        if acting_role_read(expression) {
+            *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut pins = Vec::new();
+    for column in table.columns(database)? {
+        let name = column.column_name();
+        let Some(value) = image.value(name) else {
+            continue;
+        };
+        let pin = match value {
+            None => format!("{} IS NULL", quote_identifier(name)),
+            Some(value) => format!(
+                "{} = CAST({} AS {})",
+                quote_identifier(name),
+                quote_literal(value),
+                column.data_type(database).name(database)
+            ),
+        };
+        if let Ok(pin) = parse(&pin) {
+            pins.push(pin);
+        }
+    }
+    for (name, value) in &request.settings {
+        for missing_ok in ["", ", true"] {
+            pins.push(parse(&format!(
+                "current_setting({}{missing_ok}) = {}",
+                quote_literal(name),
+                quote_literal(value)
+            ))?);
+        }
+    }
+    let mut assumptions: Vec<Assumption<'_, DB>> = pins
+        .iter()
+        .map(|pin| Assumption::Expression {
+            expression: pin,
+            outcomes: Outcomes::TRUE,
+        })
+        .collect();
+    assumptions.push(Assumption::Deployment(deployment));
+    Ok(table.truth_under(
+        database,
+        &expression,
+        IdentifierCase::AsWritten,
+        &assumptions,
+    )?)
+}
+
+/// Whether `expression` reads the role the session acts as.
+fn acting_role_read(expression: &Expr) -> bool {
+    let Expr::Function(function) = expression else {
+        return false;
+    };
+    matches!(function.args, FunctionArguments::None)
+        && function.name.0.len() == 1
+        && ["current_user", "current_role", "user"]
+            .iter()
+            .any(|name| function.name.to_string().eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn parse(sql: &str) -> Result<Expr, Error> {
+    Ok(Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)?
+        .parse_expr()?)
+}
+
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
