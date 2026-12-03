@@ -26,7 +26,8 @@ pub enum Error {
     /// A composed policy predicate or a helper body does not parse.
     #[error(transparent)]
     Predicate(#[from] sqlparser::parser::ParserError),
-    /// A policy or helper reads a relation the schema does not hold.
+    /// A policy, helper or [`Read`](crate::Read) names a relation the schema
+    /// does not hold.
     #[error("no relation `{0}` is declared")]
     UnresolvedRelation(String),
     /// A `SECURITY DEFINER` helper or a view reads as an owner the schema does

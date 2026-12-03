@@ -681,7 +681,7 @@ enum Seen {
 struct Watcher<'s> {
     name: &'s str,
     request: Request,
-    reads: Vec<Vec<Read<'s, ParserDB>>>,
+    reads: Vec<Vec<Read>>,
 }
 
 /// Every change in what a caller of `case` sees in a declared table, when one
@@ -733,8 +733,8 @@ pub fn flips(
         .iter()
         .flat_map(|watcher| watcher.reads.iter().flatten())
     {
-        if !read.iter().any(|table| ptr::eq(*table, each.table())) {
-            read.push(each.table());
+        if !read.iter().any(|table| each.reads(*table)) {
+            read.push(each.resolved(&schema)?);
         }
     }
     connection.batch_execute("BEGIN")?;
@@ -782,7 +782,7 @@ pub fn flips(
                     }
                     let mut covered = false;
                     for each in &watcher.reads[position] {
-                        if ptr::eq(each.table(), table)
+                        if each.reads(table)
                             && each.concerns(&schema, deployment, &watcher.request, &image)?
                         {
                             covered = true;
