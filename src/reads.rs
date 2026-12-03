@@ -169,10 +169,26 @@ pub fn settings<DB: DatabaseLike>(
     role: &str,
 ) -> Result<Settings, Error> {
     let walk = walked(database, table, statement, role)?;
+    let mut named = walk.settings;
+    named.extend(walk.written);
     Ok(Settings {
-        named: walk.settings,
+        named,
         every: walk.every_setting,
     })
+}
+
+/// The settings the gates of `statement` on `table` read in their own text,
+/// and those PostgreSQL reads on its own while it runs them, in helper and
+/// view bodies and the policies of the tables they read, absent when any
+/// setting may be read there.
+pub(crate) fn split_settings<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Result<(BTreeSet<String>, Option<BTreeSet<String>>), Error> {
+    let walk = walked(database, table, statement, role)?;
+    Ok((walk.written, (!walk.every_setting).then_some(walk.settings)))
 }
 
 /// The request settings a statement's policies read, the answer to
@@ -224,7 +240,9 @@ fn walked<'db, DB: DatabaseLike>(
         tables: vec![table],
         functions: Vec::new(),
         settings: BTreeSet::new(),
+        written: BTreeSet::new(),
         every_setting: false,
+        depth: 0,
     };
     let scope = Scope {
         reader: ActingRole::Declared(role),
@@ -277,10 +295,16 @@ struct Walk<'db, DB: DatabaseLike> {
     tables: Vec<&'db DB::Table>,
     /// Helpers whose bodies the walk reads, which it does not enter again.
     functions: Vec<&'db DB::Function>,
-    /// The settings read by a name written in place, lowercased.
+    /// The settings read by a name written in place where PostgreSQL reads
+    /// them on its own, in a body or a read table's policies, lowercased.
     settings: BTreeSet<String>,
+    /// The settings read by a name written in place in the gates' own text,
+    /// lowercased.
+    written: BTreeSet<String>,
     /// Whether some setting read or helper body leaves the setting unnamed.
     every_setting: bool,
+    /// How many bodies and read tables' policies the walk stands inside.
+    depth: usize,
 }
 
 /// One relation a `FROM` clause names, as its columns are told apart.
@@ -426,10 +450,12 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             path: None,
             ..scope
         };
+        self.depth += 1;
         let walked = gates
             .iter()
             .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
             .try_for_each(|term| self.expression(term.expression().expression(), inner));
+        self.depth -= 1;
         self.tables.pop();
         walked
     }
@@ -445,14 +471,17 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                     .ok_or_else(|| Error::UnsettledOwner(view.view_name().to_owned()))?,
             )
         };
-        self.query(
+        self.depth += 1;
+        let walked = self.query(
             view.definition(),
             Scope {
                 reader,
                 path: None,
                 ..scope
             },
-        )
+        );
+        self.depth -= 1;
+        walked
     }
 
     /// Walks the body of every helper `call` may reach.
@@ -505,7 +534,9 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         };
         self.functions.push(function);
         let first = self.reads.len();
+        self.depth += 1;
         let walked = self.body(function, body);
+        self.depth -= 1;
         if walked.is_ok() {
             // A table the body reads where the walk placed no read is still read.
             for table in function.referenced_tables(self.database)? {
@@ -811,43 +842,62 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
 
 impl<DB: DatabaseLike> Walk<'_, DB> {
     /// Records the setting `expression` reads when it calls
-    /// `current_setting`, lowercased, or every setting when the name is not
-    /// written in place.
+    /// `current_setting`, or every setting when the name is not written in
+    /// place.
     fn setting(&mut self, expression: &Expr) {
-        let Expr::Function(function) = expression else {
-            return;
-        };
-        let called = match function.name.0.as_slice() {
-            [name] => name,
-            [schema, name]
-                if schema
-                    .as_ident()
-                    .is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_catalog")) =>
-            {
-                name
+        match setting_read(expression) {
+            Some(SettingRead::Named(name)) if self.depth == 0 => {
+                self.written.insert(name);
             }
-            _ => return,
-        };
-        if !called
-            .as_ident()
-            .is_some_and(|name| name.value.eq_ignore_ascii_case("current_setting"))
-        {
-            return;
-        }
-        let name = match &function.args {
-            FunctionArguments::List(list) => match list.args.first() {
-                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(name))) => literal(name),
-                _ => None,
-            },
-            _ => None,
-        };
-        match name {
-            Some(name) => {
-                self.settings.insert(name.to_ascii_lowercase());
+            Some(SettingRead::Named(name)) => {
+                self.settings.insert(name);
             }
-            None => self.every_setting = true,
+            Some(SettingRead::Computed) => self.every_setting = true,
+            None => {}
         }
     }
+}
+
+/// What a `current_setting` call reads.
+pub(crate) enum SettingRead {
+    /// The setting named in place, lowercased.
+    Named(String),
+    /// A setting whose name the call computes.
+    Computed,
+}
+
+/// What `expression` reads when it calls `current_setting`.
+pub(crate) fn setting_read(expression: &Expr) -> Option<SettingRead> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    let called = match function.name.0.as_slice() {
+        [name] => name,
+        [schema, name]
+            if schema
+                .as_ident()
+                .is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_catalog")) =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    if !called
+        .as_ident()
+        .is_some_and(|name| name.value.eq_ignore_ascii_case("current_setting"))
+    {
+        return None;
+    }
+    let name = match &function.args {
+        FunctionArguments::List(list) => match list.args.first() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(name))) => literal(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(name.map_or(SettingRead::Computed, |name| {
+        SettingRead::Named(name.to_ascii_lowercase())
+    }))
 }
 
 /// The text of a string literal, bare or cast to `text`.
@@ -1201,7 +1251,9 @@ pub fn term<'db, DB: DatabaseLike>(
         tables: Vec::new(),
         functions: Vec::new(),
         settings: BTreeSet::new(),
+        written: BTreeSet::new(),
         every_setting: false,
+        depth: 0,
     };
     let scope = Scope {
         reader: ActingRole::Declared(role),

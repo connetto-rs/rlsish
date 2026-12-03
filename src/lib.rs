@@ -10,6 +10,7 @@ mod reads;
 mod request;
 mod residual;
 mod rule;
+mod set;
 
 #[cfg(feature = "parity")]
 pub mod parity;
@@ -21,3 +22,4 @@ pub use reads::{Read, Settings, Term, reads, settings, term};
 pub use request::Request;
 pub use residual::{Residual, ResidualGate, residual};
 pub use rule::{Rule, read_rule};
+pub use set::{SetGates, SetResidual, set_residual};
