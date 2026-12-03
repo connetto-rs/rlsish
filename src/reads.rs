@@ -15,7 +15,7 @@ use sqlparser::{
         BinaryOperator, Expr, FunctionArguments, FunctionSecurity, GroupByExpr, Ident, InTarget,
         JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
         SetExpr, Statement as SqlStatement, TableFactor, TableWithJoins, Value, Visit, Visitor,
-        visit_expressions_mut,
+        visit_expressions, visit_expressions_mut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -23,7 +23,7 @@ use sqlparser::{
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{acting_role_read, parse, truth},
+    judge::{acting_role_read, parse, predicate, truth},
 };
 
 /// One place a statement's policies read a table, with the condition a row of
@@ -488,6 +488,53 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             return Err(error);
         }
         Ok(outcome.is_continue().then_some(conjunct))
+    }
+
+    /// Adds to `relevant` the `SELECT` gates `member`'s policies put on its
+    /// rows for `role`, attributed to `items[0]`, after checking that `role`
+    /// may read every member column `pairs` and `relevant` name.
+    fn member_gates(
+        &self,
+        member: &'db DB::Table,
+        role: &'db DB::Role,
+        items: &[Item<'_>],
+        scope: Scope<'_, 'db, DB>,
+        pairs: &[(String, String)],
+        relevant: &mut Vec<Expr>,
+    ) -> Result<(), Error> {
+        let mut read: Vec<String> = pairs.iter().map(|(_, member)| member.clone()).collect();
+        for condition in relevant.iter() {
+            let _ = visit_expressions(condition, |expression| {
+                if let Expr::Identifier(column) = expression
+                    && !read.contains(&column.value)
+                {
+                    read.push(column.value.clone());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        let read: Vec<&str> = read.iter().map(String::as_str).collect();
+        if !(Statement::Select { columns: &read }).privileged(self.database, member, role)? {
+            return Err(Error::NotATerm("the role may not read the member columns"));
+        }
+        match member.row_security(RowStatement::Select, role, self.database)? {
+            RowSecurity::Exempt(_) => {}
+            RowSecurity::InfiniteRecursion { .. } => {
+                return Err(Error::NotATerm("the member table's policies recurse"));
+            }
+            RowSecurity::Gated(gates) => {
+                for gate in &gates {
+                    let Some(gate) = self.attributed(parse(&predicate(gate))?, items, 0, scope)?
+                    else {
+                        return Err(Error::NotATerm(
+                            "a member table policy reads more than the member row and the session",
+                        ));
+                    };
+                    relevant.push(gate);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rewrites one node of a conjunct whose children are already rewritten,
@@ -1016,14 +1063,6 @@ pub fn term<'db, DB: DatabaseLike>(
     let Some(Relation::Table(member)) = relation else {
         return Err(Error::NotATerm("the subquery reads no table"));
     };
-    if matches!(
-        member.row_security(RowStatement::Select, role, database)?,
-        RowSecurity::Gated(_)
-    ) {
-        return Err(Error::NotATerm(
-            "the member table's own policies filter its rows",
-        ));
-    }
     let naming = Naming {
         table: table.table_name(),
         columns: table
@@ -1086,6 +1125,7 @@ pub fn term<'db, DB: DatabaseLike>(
     if pairs.is_empty() {
         return Err(Error::NotATerm("no member column is paired with a column"));
     }
+    walk.member_gates(member, role, &naming.items, scope, &pairs, &mut relevant)?;
     Ok(Term {
         member: Read {
             table: member,
@@ -1478,5 +1518,88 @@ mod tests {
             compared("team IN (SELECT team FROM members WHERE kind = 'staff')"),
             []
         );
+    }
+
+    #[test]
+    fn a_term_carries_the_member_table_policies_into_its_relevance() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE authenticated;
+             CREATE ROLE bot;
+             CREATE ROLE outsider;
+             CREATE TABLE team_members (team_id TEXT NOT NULL, member_id TEXT NOT NULL,
+                 PRIMARY KEY (team_id, member_id));
+             CREATE TABLE team_notes (id INT PRIMARY KEY, team_id TEXT NOT NULL);
+             ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY open ON team_members USING (true);
+             CREATE POLICY cap ON team_members AS RESTRICTIVE FOR SELECT TO bot
+                 USING ('team_members:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));
+             GRANT SELECT ON team_notes, team_members TO authenticated, bot;
+             GRANT SELECT ON team_notes TO outsider;",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "authenticated",
+            ["authenticated", "bot", "outsider"],
+            vec![
+                SessionSetting::value(
+                    "app.user_id",
+                    SettingValue::Caller(sqlparser::ast::DataType::Text),
+                )
+                .expect("a caller setting"),
+                SessionSetting::value(
+                    "app.bot_list",
+                    SettingValue::Set {
+                        element: sqlparser::ast::DataType::Text,
+                        packing: SetPacking::Delimited(",".into()),
+                    },
+                )
+                .expect("a set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let notes = table(&database, "team_notes");
+        let written = filter(
+            "team_id IN (SELECT team_id FROM team_members \
+             WHERE member_id = current_setting('app.user_id', true))",
+        );
+        let row: Image = [
+            ("team_id".into(), Some("red".into())),
+            ("member_id".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let concerns = |role: &str, list: &str| {
+            term(&database, notes, &written, role)
+                .expect("a membership filter")
+                .member()
+                .concerns(
+                    &database,
+                    &deployment,
+                    &Request {
+                        role: role.into(),
+                        settings: BTreeMap::from([
+                            ("app.user_id".into(), "alice".into()),
+                            ("app.bot_list".into(), list.into()),
+                        ]),
+                    },
+                    &row,
+                )
+                .expect("the relevance evaluates")
+        };
+        for role in ["authenticated", "bot"] {
+            let described = term(&database, notes, &written, role).expect("a membership filter");
+            assert_eq!(
+                described.pairs(),
+                [("team_id".into(), "team_id".into())],
+                "{role}"
+            );
+        }
+        assert!(concerns("authenticated", ""));
+        assert!(concerns("bot", "team_members:read"));
+        assert!(!concerns("bot", "notes:read"));
+        assert!(matches!(
+            term(&database, notes, &written, "outsider"),
+            Err(Error::NotATerm(_))
+        ));
     }
 }
