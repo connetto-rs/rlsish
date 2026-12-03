@@ -207,6 +207,9 @@ pub(crate) fn truth<DB: DatabaseLike>(
     let _ = visit_expressions_mut(&mut expression, |expression| {
         if acting_role_read(expression) {
             *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
+        } else if login_role_read(expression) {
+            *expression =
+                Expr::Value(Value::SingleQuotedString(deployment.login_role().into()).into());
         } else if let Some(value) = setting_read(expression).and_then(|name| {
             request
                 .settings
@@ -303,6 +306,19 @@ pub(crate) fn acting_role_read(expression: &Expr) -> bool {
             .any(|name| function.name.to_string().eq_ignore_ascii_case(name))
 }
 
+/// Whether `expression` reads the role the session logged in as.
+fn login_role_read(expression: &Expr) -> bool {
+    let Expr::Function(function) = expression else {
+        return false;
+    };
+    matches!(function.args, FunctionArguments::None)
+        && function.name.0.len() == 1
+        && function
+            .name
+            .to_string()
+            .eq_ignore_ascii_case("session_user")
+}
+
 pub(crate) fn parse(sql: &str) -> Result<Expr, Error> {
     Ok(Parser::new(&PostgreSqlDialect {})
         .try_with_sql(sql)?
@@ -370,5 +386,44 @@ mod tests {
         };
         assert_eq!(answer("alice"), Answer::Allowed);
         assert_eq!(answer("bob"), Answer::Filtered);
+    }
+
+    #[test]
+    fn session_user_reads_the_login_role() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE login;
+            CREATE ROLE app;
+            GRANT app TO login;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+            GRANT SELECT ON docs TO app;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY logged ON docs USING (session_user = owner);",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new("login", ["app"], vec![]).expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let answer = |owner: &str| {
+            let row: Image = [
+                ("id".into(), Some("1".into())),
+                ("owner".into(), Some(owner.into())),
+            ]
+            .into_iter()
+            .collect();
+            crate::judge(
+                &database,
+                &deployment,
+                docs,
+                Statement::Select { columns: &["id"] },
+                &Request {
+                    role: "app".into(),
+                    settings: BTreeMap::new(),
+                },
+                Some(&row),
+                None,
+            )
+            .expect("the row is judged")
+        };
+        assert_eq!(answer("login"), Answer::Allowed);
+        assert_eq!(answer("app"), Answer::Filtered);
     }
 }
