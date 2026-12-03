@@ -23,7 +23,7 @@ use sqlparser::{
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{acting_role_read, truth},
+    judge::{acting_role_read, parse, truth},
 };
 
 /// One place a statement's policies read a table, with the condition a row of
@@ -68,7 +68,14 @@ impl<'db, DB: DatabaseLike> Read<'db, DB> {
         let Some(relevance) = &self.relevance else {
             return Ok(true);
         };
-        let truth = truth(database, deployment, self.table, relevance, request, row)?;
+        let truth = truth(
+            database,
+            deployment,
+            self.table,
+            parse(relevance)?,
+            request,
+            row,
+        )?;
         Ok(truth.outcomes.truth || truth.raising != Raising::Never)
     }
 }

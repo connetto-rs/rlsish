@@ -9,6 +9,7 @@ mod judge;
 mod reads;
 mod request;
 mod residual;
+mod rule;
 
 #[cfg(feature = "parity")]
 pub mod parity;
@@ -19,3 +20,4 @@ pub use judge::{Answer, Statement, judge};
 pub use reads::{Read, Term, reads, term};
 pub use request::Request;
 pub use residual::{Residual, ResidualGate, residual};
+pub use rule::{Rule, read_rule};

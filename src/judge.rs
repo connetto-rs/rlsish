@@ -157,7 +157,7 @@ pub fn judge<DB: DatabaseLike>(
                 database,
                 deployment,
                 table,
-                &predicate(gate),
+                parse(&predicate(gate))?,
                 request,
                 image,
             )?);
@@ -195,16 +195,15 @@ pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
     predicate
 }
 
-/// What `predicate` can evaluate to on the row `image` holds, read by `request`.
+/// What `expression` can evaluate to on the row `image` holds, read by `request`.
 pub(crate) fn truth<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     table: &DB::Table,
-    predicate: &str,
+    mut expression: Expr,
     request: &Request,
     image: &Image,
 ) -> Result<ExpressionTruth, Error> {
-    let mut expression = parse(predicate)?;
     let _ = visit_expressions_mut(&mut expression, |expression| {
         if acting_role_read(expression) {
             *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
