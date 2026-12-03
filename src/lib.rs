@@ -9,6 +9,9 @@ mod judge;
 mod request;
 mod residual;
 
+#[cfg(feature = "parity")]
+pub mod parity;
+
 pub use error::Error;
 pub use image::Image;
 pub use judge::{Answer, Statement, judge};

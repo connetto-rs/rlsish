@@ -8,20 +8,22 @@ description = "Answers PostgreSQL row-level security for one row where the row s
 repository = "https://github.com/connetto-rs/rlsish"
 publish = false
 
-
 [features]
 default = ["std"]
 std = ["sql-traits/std", "sqlparser/std"]
+# rlsish as an rls-parity engine, answering a case's probes on its seeded PostgreSQL database.
+parity = ["std", "sql-traits/parity-fixtures", "dep:diesel", "dep:serde_json"]
 
 [dependencies]
+diesel = { version = "2.4.0", features = ["postgres", "serde_json"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
 thiserror = { version = "2", default-features = false }
 
-[dev-dependencies]
-diesel = { version = "2.4.0", features = ["postgres", "serde_json"] }
-serde_json = "1.0.154"
-sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", features = ["parity-fixtures"] }
+[[test]]
+name = "fixtures"
+required-features = ["parity"]
 
 [patch.crates-io]
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }

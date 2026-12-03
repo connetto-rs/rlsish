@@ -1,0 +1,642 @@
+//! rlsish as an rls-parity engine, answering a case's probes on its seeded database.
+
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+use diesel::{
+    connection::SimpleConnection,
+    pg::PgConnection,
+    prelude::*,
+    result::Error as DieselError,
+    sql_types::{Bool, Jsonb, Text},
+};
+use serde_json::Value;
+use sql_traits::{
+    parity::{
+        Answer as ParityAnswer, Case, EngineAnswer, MissingKeyColumn, RecordedAnswer, Shape, Table,
+        Write, identifier,
+    },
+    prelude::*,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+
+use crate::{
+    Answer, Image, Request, Residual, ResidualGate, Statement,
+    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE},
+};
+
+mod sql {
+    use diesel::sql_types::{Bool, Text};
+
+    #[diesel::declare_sql_function]
+    extern "SQL" {
+        fn set_config(name: Text, value: Text, local: Bool) -> Text;
+    }
+}
+
+/// One row as `to_jsonb` spells it.
+#[derive(QueryableByName)]
+struct JsonbRow {
+    #[diesel(sql_type = Jsonb)]
+    row: Value,
+}
+
+/// A gate's answer.
+#[derive(QueryableByName)]
+struct Pass {
+    #[diesel(sql_type = Bool)]
+    passes: bool,
+}
+
+/// One row a caller's statement reaches, to be answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// The caller's name.
+    pub caller: String,
+    /// The row, its table name and key joined by a colon.
+    pub row: String,
+    /// The statement the caller runs, spelled as the case's tables spell it.
+    pub statement: String,
+}
+
+impl From<&RecordedAnswer> for Probe {
+    fn from(recorded: &RecordedAnswer) -> Self {
+        Self {
+            caller: recorded.caller.clone(),
+            row: recorded.row.clone(),
+            statement: recorded.statement.clone(),
+        }
+    }
+}
+
+/// A probe rlsish settled without PostgreSQL, where the residual it renders
+/// answers otherwise on PostgreSQL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contradiction {
+    /// The probe.
+    pub probe: Probe,
+    /// rlsish's answer.
+    pub local: Answer,
+    /// PostgreSQL's answer for the residual.
+    pub residual: Answer,
+}
+
+/// rlsish's run of one case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replay {
+    /// Why rlsish refuses part of the schema, absent when it judges every
+    /// table the case declares.
+    pub refusal: Option<String>,
+    /// One answer per probe, in the probes' order.
+    pub answers: Vec<EngineAnswer>,
+    /// How many probes rlsish settled without PostgreSQL.
+    pub settled: usize,
+    /// Every settled probe whose residual PostgreSQL answers otherwise.
+    pub contradictions: Vec<Contradiction>,
+}
+
+/// Why a case could not be replayed at all. A failure confined to one probe
+/// is that probe's [`ParityAnswer::Error`] instead.
+#[derive(Debug, thiserror::Error)]
+pub enum ParityError {
+    /// The case's database refused a query the replay needs.
+    #[error(transparent)]
+    Database(#[from] DieselError),
+    /// A seeded or inserted row lacks a key column.
+    #[error(transparent)]
+    Key(#[from] MissingKeyColumn),
+    /// rlsish could not render a residual.
+    #[error(transparent)]
+    Rlsish(#[from] crate::Error),
+}
+
+/// Answer `probes` of `case` under `deployment`, `connection` reaching the
+/// case's seeded database as a role that may `SET ROLE` to every caller.
+///
+/// Each probe's statement is matched by its exact text against the case's
+/// reads and writes as `sql_traits::parity::Table` spells them, and its row by
+/// the key of a seeded row or of an insert's row. A probe naming no such
+/// caller, statement or row, or one rlsish cannot judge, is answered
+/// [`ParityAnswer::Error`]. Every probe is also answered by its residual on
+/// PostgreSQL, so a settled answer the residual contradicts is reported.
+///
+/// # Errors
+///
+/// Returns a [`ParityError`] when the seeded rows cannot be read or a
+/// residual cannot run.
+pub fn replay(
+    case: &Case,
+    deployment: &Deployment,
+    probes: impl IntoIterator<Item = Probe>,
+    connection: &mut PgConnection,
+) -> Result<Replay, ParityError> {
+    let probes: Vec<Probe> = probes.into_iter().collect();
+    let schema = match ParserDB::parse::<PostgreSqlDialect>(&case.schema) {
+        Ok(schema) => schema,
+        Err(error) => {
+            let reason = error.to_string();
+            return Ok(Replay {
+                answers: probes
+                    .into_iter()
+                    .map(|probe| answered(probe, ParityAnswer::Refused(reason.clone())))
+                    .collect(),
+                refusal: Some(reason),
+                settled: 0,
+                contradictions: Vec::new(),
+            });
+        }
+    };
+    let refusal = case
+        .config
+        .tables
+        .iter()
+        .find(|table| lookup(&schema, table).is_none())
+        .map(refused);
+    let mut run = Run {
+        case,
+        schema: &schema,
+        deployment,
+        targets: targets(case, connection)?,
+        connection,
+        settled: 0,
+        contradictions: Vec::new(),
+    };
+    let verdicts = probes
+        .iter()
+        .map(|probe| run.verdict(probe))
+        .collect::<Result<Vec<_>, _>>()?;
+    let aborts: BTreeMap<(&str, &str), &Outcome> = probes
+        .iter()
+        .zip(&verdicts)
+        .filter_map(|(probe, verdict)| match verdict {
+            Verdict::Answered { outcome, .. } if matches!(outcome, Outcome::Raised { .. }) => {
+                Some(((probe.caller.as_str(), probe.statement.as_str()), outcome))
+            }
+            _ => None,
+        })
+        .collect();
+    let answers = probes
+        .iter()
+        .zip(&verdicts)
+        .map(|(probe, verdict)| {
+            let answer = match verdict {
+                // A raise on any row aborts the statement on every row.
+                Verdict::Answered { outcome, reads } => aborts
+                    .get(&(probe.caller.as_str(), probe.statement.as_str()))
+                    .copied()
+                    .unwrap_or(outcome)
+                    .answer(*reads),
+                Verdict::Failed(reason) => ParityAnswer::Error(reason.clone()),
+                Verdict::Refused(reason) => ParityAnswer::Refused(reason.clone()),
+            };
+            answered(probe.clone(), answer)
+        })
+        .collect();
+    Ok(Replay {
+        refusal,
+        answers,
+        settled: run.settled,
+        contradictions: run.contradictions,
+    })
+}
+
+fn answered(probe: Probe, answer: ParityAnswer) -> EngineAnswer {
+    EngineAnswer {
+        caller: probe.caller,
+        row: probe.row,
+        statement: probe.statement,
+        answer,
+    }
+}
+
+/// The schema's table the case declares, absent when the name is no table.
+fn lookup<'s>(
+    schema: &'s ParserDB,
+    table: &Table,
+) -> Option<&'s <ParserDB as DatabaseLike>::Table> {
+    schema
+        .tables()
+        .find(|candidate| candidate.table_name() == table.name)
+}
+
+/// Why rlsish refuses a declared name that is no table.
+fn refused(table: &Table) -> String {
+    format!("rlsish judges tables and `{}` is none", table.name)
+}
+
+/// What a statement does to a row, with PostgreSQL's message for a raise.
+#[derive(Clone, Debug)]
+enum Outcome {
+    Allowed,
+    Filtered,
+    Raised { sqlstate: String, message: String },
+}
+
+impl Outcome {
+    /// `answer` of a statement on `table`, a raise spelled as PostgreSQL
+    /// reports it.
+    fn local(answer: Answer, table: &str) -> Self {
+        match answer {
+            Answer::Allowed | Answer::Undecided => Self::Allowed,
+            Answer::Filtered => Self::Filtered,
+            Answer::Raised(sqlstate) => {
+                let message = match sqlstate.as_str() {
+                    INSUFFICIENT_PRIVILEGE => format!("permission denied for table {table}"),
+                    INFINITE_RECURSION => {
+                        format!("infinite recursion detected in policy for relation \"{table}\"")
+                    }
+                    other => other.to_owned(),
+                };
+                Self::Raised { sqlstate, message }
+            }
+        }
+    }
+
+    fn judged(&self) -> Answer {
+        match self {
+            Self::Allowed => Answer::Allowed,
+            Self::Filtered => Answer::Filtered,
+            Self::Raised { sqlstate, .. } => Answer::Raised(sqlstate.clone()),
+        }
+    }
+
+    /// The answer rls-parity records for a read, or for a write.
+    fn answer(&self, reads: bool) -> ParityAnswer {
+        match (self, reads) {
+            (Self::Allowed, true) => ParityAnswer::Visible,
+            (Self::Filtered, true) => ParityAnswer::Hidden,
+            (Self::Raised { message, .. }, true) => ParityAnswer::Error(message.clone()),
+            (Self::Allowed, false) => ParityAnswer::Changed,
+            (Self::Filtered, false) => ParityAnswer::Skipped,
+            (Self::Raised { sqlstate, .. }, false) => ParityAnswer::Rejected(sqlstate.clone()),
+        }
+    }
+}
+
+/// What rlsish answers for one probe.
+enum Verdict {
+    Answered { outcome: Outcome, reads: bool },
+    Failed(String),
+    Refused(String),
+}
+
+/// The row versions one statement judges on one row.
+struct Target<'c> {
+    table: &'c Table,
+    shape: Shape,
+    write: Option<&'c Write>,
+    existing: Option<Value>,
+    resulting: Option<Value>,
+}
+
+/// The columns a target's statement reads, sets and inserts.
+struct Reached<'t> {
+    key: Vec<&'t str>,
+    read: Vec<&'t str>,
+    sets: Vec<&'t str>,
+    inserted: Vec<&'t str>,
+}
+
+impl<'t> Reached<'t> {
+    fn of(target: &'t Target<'_>) -> Self {
+        let names = |names: Option<Vec<&'t str>>| names.unwrap_or_default();
+        Self {
+            key: target.table.key.iter().map(String::as_str).collect(),
+            read: target.table.columns.iter().map(String::as_str).collect(),
+            sets: names(
+                target
+                    .write
+                    .map(|write| write.set.keys().map(String::as_str).collect()),
+            ),
+            inserted: names(
+                target
+                    .write
+                    .map(|write| write.row.keys().map(String::as_str).collect()),
+            ),
+        }
+    }
+
+    fn statement(&self, shape: Shape) -> Statement<'_> {
+        match shape {
+            Shape::Select => Statement::Select {
+                columns: &self.read,
+            },
+            Shape::SelectForUpdate => Statement::SelectLocking {
+                columns: &self.read,
+            },
+            Shape::Insert => Statement::Insert {
+                columns: &self.inserted,
+            },
+            Shape::Update => Statement::Update {
+                reads: &self.key,
+                sets: &self.sets,
+            },
+            Shape::UpdateWithoutWhere => Statement::Update {
+                reads: &[],
+                sets: &self.sets,
+            },
+            Shape::Delete => Statement::Delete { reads: &self.key },
+        }
+    }
+}
+
+/// Every statement and row the case measures, keyed by statement and row.
+fn targets<'c>(
+    case: &'c Case,
+    connection: &mut PgConnection,
+) -> Result<BTreeMap<(String, String), Target<'c>>, ParityError> {
+    let mut targets = BTreeMap::new();
+    for table in &case.config.tables {
+        let rows = rows(connection, &table.name)?;
+        let row_of = |row: &Value| -> Result<String, MissingKeyColumn> {
+            Ok(format!(
+                "{}:{}",
+                table.name,
+                table.row_key(|column| row.get(column))?
+            ))
+        };
+        for shape in case.reads(table) {
+            for row in &rows {
+                targets.insert(
+                    (table.statement(shape), row_of(row)?),
+                    Target {
+                        table,
+                        shape,
+                        write: None,
+                        existing: Some(row.clone()),
+                        resulting: None,
+                    },
+                );
+            }
+        }
+        for write in case.writes().filter(|write| write.table == table.name) {
+            let target = |existing: Option<&Value>, resulting| Target {
+                table,
+                shape: write.shape,
+                write: Some(write),
+                existing: existing.cloned(),
+                resulting,
+            };
+            match write.shape {
+                Shape::Insert => {
+                    let row = Value::Object(
+                        write
+                            .row
+                            .iter()
+                            .map(|(column, value)| (column.clone(), value.clone()))
+                            .collect(),
+                    );
+                    let resulting = resulting(connection, &table.resulting_statement(write, None))?;
+                    targets.insert(
+                        (table.write_statement(write, None), row_of(&row)?),
+                        target(None, resulting),
+                    );
+                }
+                Shape::UpdateWithoutWhere => {
+                    for row in &rows {
+                        let resulting =
+                            resulting(connection, &table.resulting_statement(write, Some(row)))?;
+                        targets.insert(
+                            (table.write_statement(write, None), row_of(row)?),
+                            target(Some(row), resulting),
+                        );
+                    }
+                }
+                _ => {
+                    for row in &rows {
+                        let resulting = if write.shape == Shape::Update {
+                            resulting(connection, &table.resulting_statement(write, Some(row)))?
+                        } else {
+                            None
+                        };
+                        targets.insert(
+                            (table.write_statement(write, Some(row)), row_of(row)?),
+                            target(Some(row), resulting),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Every row of `table` as the owner reads it.
+fn rows(connection: &mut PgConnection, table: &str) -> Result<Vec<Value>, DieselError> {
+    // The case names the table at runtime, so no `table!` schema exists for it.
+    Ok(diesel::sql_query(format!(
+        "SELECT to_jsonb(t) AS row FROM {} t",
+        identifier(table)
+    ))
+    .load::<JsonbRow>(connection)?
+    .into_iter()
+    .map(|row| row.row)
+    .collect())
+}
+
+/// The row the owner's `statement` returns, rolled back, absent when the
+/// owner's write fails.
+fn resulting(connection: &mut PgConnection, statement: &str) -> Result<Option<Value>, DieselError> {
+    connection.batch_execute("BEGIN")?;
+    // The case's write is runtime fixture data.
+    let rows = diesel::sql_query(statement).load::<JsonbRow>(connection);
+    connection.batch_execute("ROLLBACK")?;
+    Ok(rows
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .map(|row| row.row))
+}
+
+/// `row` of `table` as each column's text output spells it.
+fn image(
+    connection: &mut PgConnection,
+    table: &str,
+    columns: &[String],
+    row: &Value,
+) -> Result<Image, DieselError> {
+    let pairs = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "'{}', CAST(r.{} AS TEXT)",
+                column.replace('\'', "''"),
+                identifier(column)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The case names the table and its columns at runtime.
+    let text = diesel::sql_query(format!(
+        "SELECT jsonb_build_object({pairs}) AS row \
+         FROM jsonb_populate_record(CAST(NULL AS {}), $1) r",
+        identifier(table)
+    ))
+    .bind::<Jsonb, _>(row)
+    .get_result::<JsonbRow>(connection)?;
+    let Value::Object(values) = text.row else {
+        return Ok(Image::default());
+    };
+    Ok(values
+        .into_iter()
+        .map(|(column, value)| (column, value.as_str().map(str::to_owned)))
+        .collect())
+}
+
+/// One case's replay in progress.
+struct Run<'r, 'c> {
+    case: &'c Case,
+    schema: &'r ParserDB,
+    deployment: &'r Deployment,
+    targets: BTreeMap<(String, String), Target<'c>>,
+    connection: &'r mut PgConnection,
+    settled: usize,
+    contradictions: Vec<Contradiction>,
+}
+
+impl Run<'_, '_> {
+    /// rlsish's answer for `probe`, checked against its residual on PostgreSQL.
+    fn verdict(&mut self, probe: &Probe) -> Result<Verdict, ParityError> {
+        let Some(caller) = self
+            .case
+            .config
+            .callers
+            .iter()
+            .find(|caller| caller.name == probe.caller)
+        else {
+            return Ok(Verdict::Failed(format!("no caller `{}`", probe.caller)));
+        };
+        let Some(target) = self
+            .targets
+            .get(&(probe.statement.clone(), probe.row.clone()))
+        else {
+            return Ok(Verdict::Failed(format!(
+                "no row `{}` for `{}`",
+                probe.row, probe.statement
+            )));
+        };
+        let Some(table) = lookup(self.schema, target.table) else {
+            return Ok(Verdict::Refused(refused(target.table)));
+        };
+        let name = target.table.name.as_str();
+        let columns: Vec<String> = table
+            .columns(self.schema)
+            .map_err(crate::Error::from)?
+            .map(|column| column.column_name().to_owned())
+            .collect();
+        let reached = Reached::of(target);
+        let statement = reached.statement(target.shape);
+        let existing = target
+            .existing
+            .as_ref()
+            .map(|row| image(self.connection, name, &columns, row))
+            .transpose()?;
+        let resulting = target
+            .resulting
+            .as_ref()
+            .map(|row| image(self.connection, name, &columns, row))
+            .transpose()?;
+        let request = Request {
+            role: caller.role.clone(),
+            settings: caller.settings.clone(),
+        };
+        let local = match crate::judge(
+            self.schema,
+            self.deployment,
+            table,
+            statement,
+            &request,
+            existing.as_ref(),
+            resulting.as_ref(),
+        ) {
+            Ok(local) => local,
+            Err(error) => return Ok(Verdict::Failed(error.to_string())),
+        };
+        let residual = crate::residual(self.schema, table, statement, &caller.role)?;
+        let literal = |image: Option<&Image>| {
+            image
+                .map(|image| ResidualGate::row(self.schema, table, image))
+                .transpose()
+        };
+        let rows = [literal(existing.as_ref())?, literal(resulting.as_ref())?];
+        let Some(postgres) = run(self.connection, &residual, &request, &rows, name)? else {
+            return Ok(Verdict::Failed(format!(
+                "the table owner's `{}` produces no row",
+                probe.statement
+            )));
+        };
+        let reads = target.shape.reads();
+        if local == Answer::Undecided {
+            return Ok(Verdict::Answered {
+                outcome: postgres,
+                reads,
+            });
+        }
+        self.settled += 1;
+        if local != postgres.judged() {
+            self.contradictions.push(Contradiction {
+                probe: probe.clone(),
+                local: local.clone(),
+                residual: postgres.judged(),
+            });
+        }
+        Ok(Verdict::Answered {
+            outcome: Outcome::local(local, name),
+            reads,
+        })
+    }
+}
+
+/// What PostgreSQL answers for `residual` when `request` acts, `rows` being
+/// the existing and the resulting row's literals, absent when a gate needs a
+/// row version not supplied.
+fn run(
+    connection: &mut PgConnection,
+    residual: &Residual,
+    request: &Request,
+    rows: &[Option<String>; 2],
+    table: &str,
+) -> Result<Option<Outcome>, DieselError> {
+    let Residual::Gates(gates) = residual else {
+        return Ok(Some(Outcome::local(residual.answer(&[]), table)));
+    };
+    let mut bound = Vec::with_capacity(gates.len());
+    for gate in gates {
+        let Some(row) = &rows[usize::from(gate.resulting)] else {
+            return Ok(None);
+        };
+        bound.push((gate, row));
+    }
+    connection.batch_execute("BEGIN")?;
+    let passes = (|| {
+        connection.batch_execute(&format!("SET LOCAL ROLE {}", identifier(&request.role)))?;
+        for (name, value) in &request.settings {
+            diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
+        }
+        let mut passes = vec![];
+        for (gate, row) in &bound {
+            // The gate is SQL rlsish renders from the schema at runtime.
+            let pass = diesel::sql_query(format!("SELECT ({}) AS passes", gate.sql))
+                .bind::<Text, _>(*row)
+                .get_result::<Pass>(connection)?;
+            passes.push(pass.passes);
+        }
+        Ok::<_, DieselError>(passes)
+    })();
+    connection.batch_execute("ROLLBACK")?;
+    match passes {
+        Ok(passes) => Ok(Some(Outcome::local(residual.answer(&passes), table))),
+        Err(DieselError::DatabaseError(_, information)) => Ok(Some(Outcome::Raised {
+            sqlstate: information
+                .sqlstate()
+                .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned()),
+            message: information.message().to_owned(),
+        })),
+        Err(error) => Err(error),
+    }
+}

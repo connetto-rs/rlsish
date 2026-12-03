@@ -20,9 +20,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: sudo apt-get install -y libpq-dev
       - run: cargo +stable fmt --check
-      - run: cargo +stable clippy --release --locked --all-targets -- -D warnings
+      - run: cargo +stable clippy --release --locked --all-targets --features parity -- -D warnings
       - run: cargo +stable clippy --release --locked --lib --no-default-features -- -D warnings
-      - run: cargo +stable doc --locked --no-deps
+      - run: cargo +stable doc --locked --no-deps --features parity
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo +stable test --release --locked --lib
@@ -57,4 +57,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
       - run: sudo apt-get install -y libpq-dev
-      - run: cargo +stable test --release --locked --test fixtures -- --ignored --nocapture
+      - run: cargo +stable test --release --locked --features parity --test fixtures -- --ignored --nocapture
