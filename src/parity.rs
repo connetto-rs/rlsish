@@ -14,7 +14,7 @@ use diesel::{
     connection::SimpleConnection,
     pg::PgConnection,
     prelude::*,
-    result::Error as DieselError,
+    result::{DatabaseErrorInformation, Error as DieselError},
     sql_types::{Array, Bool, Jsonb, Nullable, Text},
 };
 use serde_json::Value;
@@ -634,9 +634,7 @@ fn run(
     match passes {
         Ok(passes) => Ok(Some(Outcome::local(residual.answer(&passes), table))),
         Err(DieselError::DatabaseError(_, information)) => Ok(Some(Outcome::Raised {
-            sqlstate: information
-                .sqlstate()
-                .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned()),
+            sqlstate: sqlstate(information.as_ref()),
             message: information.message().to_owned(),
         })),
         Err(error) => Err(error),
@@ -935,7 +933,8 @@ pub struct SetComparison {
 /// statement per group of callers with its own [`residual`](crate::residual).
 ///
 /// A group whose statement errors is left to the per-caller statements and
-/// is not compared.
+/// is not compared when a member's own statement raises. Otherwise each
+/// member counts as a mismatch answered by the error's SQLSTATE.
 ///
 /// # Errors
 ///
@@ -1004,8 +1003,17 @@ pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison,
                 for group in set.groups(&requests) {
                     let members: Vec<&Request> =
                         group.iter().map(|position| &requests[*position]).collect();
-                    let Some(answers) = run_set(connection, &set, &members, &literal)? else {
-                        continue;
+                    let answers = match run_set(connection, &set, &members, &literal)? {
+                        Ok(answers) => answers,
+                        // A member whose own statement raises raises the group's too.
+                        Err(_)
+                            if group.iter().any(|position| {
+                                matches!(alone[*position], Some(Answer::Raised(_)))
+                            }) =>
+                        {
+                            continue;
+                        }
+                        Err(sqlstate) => vec![Answer::Raised(sqlstate); group.len()],
                     };
                     for (position, answer) in group.iter().zip(answers) {
                         let Some(own) = &alone[*position] else {
@@ -1030,20 +1038,16 @@ pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison,
 }
 
 /// What one set statement per gate answers for `requests`, which share a
-/// group, the row bound as `row`, absent when a statement errors or a gate
-/// reads the resulting row.
+/// group, the row bound as `row`, or the SQLSTATE a statement raises.
 fn run_set(
     connection: &mut PgConnection,
     set: &SetGates,
     requests: &[&Request],
     row: &str,
-) -> Result<Option<Vec<Answer>>, DieselError> {
+) -> Result<Result<Vec<Answer>, String>, DieselError> {
     let Some(first) = requests.first() else {
-        return Ok(Some(Vec::new()));
+        return Ok(Ok(Vec::new()));
     };
-    if set.gates().iter().any(|gate| gate.resulting) {
-        return Ok(None);
-    }
     let bindings = set.bindings(requests);
     connection.batch_execute("BEGIN")?;
     let passes = (|| {
@@ -1072,8 +1076,15 @@ fn run_set(
     })();
     connection.batch_execute("ROLLBACK")?;
     match passes {
-        Ok(passes) => Ok(Some(set.answers(&passes))),
-        Err(DieselError::DatabaseError(..)) => Ok(None),
+        Ok(passes) => Ok(Ok(set.answers(&passes))),
+        Err(DieselError::DatabaseError(_, information)) => Ok(Err(sqlstate(information.as_ref()))),
         Err(error) => Err(error),
     }
+}
+
+/// The SQLSTATE of a PostgreSQL error, `XX000` where it names none.
+fn sqlstate(information: &dyn DatabaseErrorInformation) -> String {
+    information
+        .sqlstate()
+        .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned())
 }

@@ -28,10 +28,12 @@ pub enum SetResidual {
 
 /// The gates of a [`SetResidual`] and how its watchers group.
 ///
-/// Each gate's statement runs once per group as the role, with the
-/// [`SetGates::shared`] settings of the group set. It binds the row as `$1`
-/// and the [`SetGates::bindings`] arrays after it, each as `text[]`, and
-/// answers one boolean `passes` per watcher, in the order of the arrays.
+/// Each gate's statement runs once per group as the role, in a transaction
+/// of its own with the [`SetGates::shared`] settings of the group set. It
+/// binds the row as `$1` and the [`SetGates::bindings`] arrays after it, each
+/// as `text[]`, and answers one boolean `passes` per watcher, in the order of
+/// the arrays. A group whose statement errors is answered watcher by watcher
+/// with [`residual`](crate::residual).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetGates {
     /// The settings PostgreSQL reads on its own, absent when it may read any.
