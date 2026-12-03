@@ -68,7 +68,7 @@ impl ResidualGate {
         table: &DB::Table,
         image: &Image,
     ) -> Result<String, Error> {
-        image.composite(table.columns(database)?.map(ColumnLike::column_name))
+        image.composite(table.columns(database)?.map(ColumnLike::stored_column_name))
     }
 }
 
@@ -98,26 +98,71 @@ pub fn residual<DB: DatabaseLike>(
         }
         RowSecurity::Gated(gates) => gates,
     };
-    let relation = match table.table_schema() {
-        Some(schema) => format!(
-            "{}.{}",
-            quote_identifier(schema),
-            quote_identifier(table.table_name())
-        ),
-        None => quote_identifier(table.table_name()),
-    };
+    let name = quote_identifier(&table.stored_table_name());
+    let schema = table
+        .stored_table_schema()
+        .map(|schema| format!("{}.", quote_identifier(&schema)))
+        .unwrap_or_default();
     let mut residual: Vec<ResidualGate> = gates
         .iter()
         .map(|gate| ResidualGate {
             resulting: gate.row() != RowVersion::Existing,
             raises: gate.failure() == GateFailure::Raise,
             sql: format!(
-                "SELECT COALESCE(({}), false) FROM (SELECT (CAST($1 AS {relation})).*) AS {}",
+                "SELECT COALESCE(({}), false) FROM (SELECT (CAST($1 AS {schema}{name})).*) AS {name}",
                 predicate(gate),
-                quote_identifier(table.table_name())
             ),
         })
         .collect();
     residual.sort_by_key(|gate| gate.raises);
     Ok(Residual::Gates(residual))
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::*;
+
+    #[test]
+    fn a_gate_names_its_relation_and_row_as_postgresql_stores_them() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE SCHEMA Crm;
+            CREATE TABLE Crm.Docs (Id INT PRIMARY KEY, OwnerId TEXT);
+            GRANT SELECT ON Crm.Docs TO app;
+            ALTER TABLE Crm.Docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON Crm.Docs USING (OwnerId = current_user);",
+        )
+        .expect("the schema parses");
+        let docs = database.tables().next().expect("the table exists");
+        let Residual::Gates(gates) = residual(
+            &database,
+            docs,
+            Statement::Select { columns: &["Id"] },
+            "app",
+        )
+        .expect("the residual") else {
+            panic!("the policy gates the read");
+        };
+        let [gate] = &gates[..] else {
+            panic!("one gate in {gates:?}");
+        };
+        assert!(
+            gate.sql
+                .ends_with("FROM (SELECT (CAST($1 AS \"crm\".\"docs\")).*) AS \"docs\""),
+            "{}",
+            gate.sql
+        );
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("ownerid".into(), Some("app".into())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            ResidualGate::row(&database, docs, &row).expect("the row binds"),
+            "(\"1\",\"app\")"
+        );
+    }
 }

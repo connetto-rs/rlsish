@@ -228,15 +228,15 @@ pub(crate) fn truth<DB: DatabaseLike>(
     });
     let mut pins = Vec::new();
     for column in table.columns(database)? {
-        let name = column.column_name();
-        let Some(value) = image.value(name) else {
+        let name = column.stored_column_name();
+        let Some(value) = image.value(&name) else {
             continue;
         };
         let pin = match value {
-            None => format!("{} IS NULL", quote_identifier(name)),
+            None => format!("{} IS NULL", quote_identifier(&name)),
             Some(value) => format!(
                 "{} = CAST({} AS {})",
-                quote_identifier(name),
+                quote_identifier(&name),
                 quote_literal(value),
                 column.data_type(database).name(database)
             ),
@@ -425,5 +425,53 @@ mod tests {
         };
         assert_eq!(answer("login"), Answer::Allowed);
         assert_eq!(answer("app"), Answer::Filtered);
+    }
+
+    #[test]
+    fn an_image_names_each_column_as_postgresql_stores_it() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE TABLE Docs (Id INT PRIMARY KEY, OwnerId TEXT);
+            GRANT SELECT ON Docs TO app;
+            ALTER TABLE Docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON Docs USING (OwnerId = current_setting('app.user_id', true));",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value(
+                    "app.user_id",
+                    SettingValue::Caller(sqlparser::ast::DataType::Text),
+                )
+                .expect("a caller setting"),
+            ],
+        )
+        .expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("ownerid".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let answer = |user: &str| {
+            crate::judge(
+                &database,
+                &deployment,
+                docs,
+                Statement::Select { columns: &["Id"] },
+                &Request {
+                    role: "app".into(),
+                    settings: BTreeMap::from([("app.user_id".into(), user.into())]),
+                },
+                Some(&row),
+                None,
+            )
+            .expect("the row is judged")
+        };
+        assert_eq!(answer("alice"), Answer::Allowed);
+        assert_eq!(answer("bob"), Answer::Filtered);
     }
 }

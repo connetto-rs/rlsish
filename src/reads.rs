@@ -9,7 +9,10 @@ use alloc::{
 };
 use core::{mem, ops::ControlFlow, ptr};
 
-use sql_traits::prelude::*;
+use sql_traits::{
+    prelude::*,
+    utils::identifier_resolution::{stored_ident_name, stored_identifier},
+};
 use sqlparser::{
     ast::{
         BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
@@ -23,7 +26,7 @@ use sqlparser::{
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{acting_role_read, parse, predicate, truth},
+    judge::{acting_role_read, parse, predicate, quote_identifier, truth},
 };
 
 /// One place a statement's policies read a table, with the condition a row of
@@ -284,10 +287,12 @@ struct Walk<'db, DB: DatabaseLike> {
 struct Item<'a> {
     /// The name the clause qualifies the item's columns with.
     qualifier: Option<&'a Ident>,
-    /// The name of the relation, which qualifies its columns without an alias.
-    name: Option<&'a str>,
-    /// The item's columns, absent when the walk does not know them.
-    columns: Option<Vec<&'a str>>,
+    /// The stored name of the relation, which qualifies its columns without
+    /// an alias.
+    name: Option<Cow<'a, str>>,
+    /// The stored names of the item's columns, absent when the walk does not
+    /// know them.
+    columns: Option<Vec<Cow<'a, str>>>,
 }
 
 impl<'db, DB: DatabaseLike> Walk<'db, DB> {
@@ -387,7 +392,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             return Err(Error::UnresolvedRelation(name.to_string()));
         };
         if target.schema().is_none()
-            && ctes.contains(&folded(target.name(), target.name_is_quoted()))
+            && ctes.contains(stored_identifier(target.name(), target.name_is_quoted()).as_ref())
         {
             return Ok(None);
         }
@@ -605,6 +610,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                 ControlFlow::<()>::Continue(())
             });
         }
+        let read: Vec<String> = read.iter().map(|name| quote_identifier(name)).collect();
         let read: Vec<&str> = read.iter().map(String::as_str).collect();
         if !(Statement::Select { columns: &read }).privileged(self.database, member, role)? {
             return Err(Error::NotATerm("the role may not read the member columns"));
@@ -885,9 +891,8 @@ fn cte_names<V: Visit>(node: &V) -> BTreeSet<String> {
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
             if let Some(with) = &query.with {
                 for cte in &with.cte_tables {
-                    let name = &cte.alias.name;
                     self.0
-                        .insert(folded(&name.value, name.quote_style.is_some()));
+                        .insert(stored_ident_name(&cte.alias.name).into_owned());
                 }
             }
             ControlFlow::Continue(())
@@ -1005,14 +1010,14 @@ fn item<'a, DB: DatabaseLike>(
             .0
             .last()
             .and_then(ObjectNamePart::as_ident)
-            .map(|ident| ident.value.as_str()),
+            .map(stored_ident_name),
         _ => None,
     };
     let columns = match relation {
         Some(Relation::Table(table)) => Some(
             table
                 .columns(database)?
-                .map(ColumnLike::column_name)
+                .map(ColumnLike::stored_column_name)
                 .collect(),
         ),
         _ => None,
@@ -1035,24 +1040,24 @@ fn column_of(
 ) -> Option<String> {
     let item = items.get(position)?;
     let columns = item.columns.as_ref()?;
-    let wanted = folded(&name.value, name.quote_style.is_some());
-    let column = *columns.iter().find(|column| **column == wanted)?;
+    let wanted = stored_ident_name(name);
+    let column = columns.iter().find(|column| **column == wanted)?;
     if let Some(qualifier) = qualifier {
-        let wanted = folded(&qualifier.value, qualifier.quote_style.is_some());
+        let wanted = stored_ident_name(qualifier);
         let names_item = match item.qualifier {
-            Some(alias) => folded(&alias.value, alias.quote_style.is_some()) == wanted,
-            None => item.name.is_some_and(|name| name == wanted),
+            Some(alias) => stored_ident_name(alias) == wanted,
+            None => item.name.as_ref().is_some_and(|name| *name == wanted),
         };
-        names_item.then(|| column.to_owned())
+        names_item.then(|| String::from(column.as_ref()))
     } else {
         let elsewhere = items.iter().enumerate().any(|(other, item)| {
             other != position
                 && item
                     .columns
                     .as_ref()
-                    .is_none_or(|columns| columns.contains(&column))
+                    .is_none_or(|columns| columns.contains(column))
         });
-        (!elsewhere).then(|| column.to_owned())
+        (!elsewhere).then(|| String::from(column.as_ref()))
     }
 }
 
@@ -1116,15 +1121,6 @@ fn target(name: &ObjectName) -> Option<TargetName<'_>> {
     }
 }
 
-/// An identifier as PostgreSQL stores it, folded to lower case unless quoted.
-fn folded(name: &str, quoted: bool) -> String {
-    if quoted {
-        name.to_owned()
-    } else {
-        name.to_lowercase()
-    }
-}
-
 /// A membership filter on a table, which admits a row when some row of the
 /// member table holds the row's values in its paired columns and meets the
 /// member read's relevance.
@@ -1145,7 +1141,7 @@ impl<'db, DB: DatabaseLike> Term<'db, DB> {
     }
 
     /// Each column of the filtered table with the member column it must
-    /// equal, as the filter writes them.
+    /// equal, both by the name PostgreSQL stores.
     #[must_use]
     pub fn pairs(&self) -> &[(String, String)] {
         &self.pairs
@@ -1217,10 +1213,10 @@ pub fn term<'db, DB: DatabaseLike>(
         return Err(Error::NotATerm("the subquery reads no table"));
     };
     let naming = Naming {
-        table: table.table_name(),
+        table: table.stored_table_name(),
         columns: table
             .columns(database)?
-            .map(ColumnLike::column_name)
+            .map(ColumnLike::stored_column_name)
             .collect(),
         items: [item(database, from, relation)?],
     };
@@ -1338,8 +1334,8 @@ fn membership(expression: &Expr) -> Result<(Option<&Expr>, &Select, &TableFactor
 /// The columns of the filtered table and of the member table a membership
 /// filter names.
 struct Naming<'a> {
-    table: &'a str,
-    columns: Vec<&'a str>,
+    table: Cow<'a, str>,
+    columns: Vec<Cow<'a, str>>,
     items: [Item<'a>; 1],
 }
 
@@ -1355,13 +1351,12 @@ impl Naming<'_> {
             },
             _ => return None,
         };
-        let wanted = folded(&name.value, name.quote_style.is_some());
-        let column = *self.columns.iter().find(|column| **column == wanted)?;
+        let wanted = stored_ident_name(name);
+        let column = self.columns.iter().find(|column| **column == wanted)?;
         let shadowed = inside && column_of(&self.items, 0, qualifier, name).is_some();
-        let names_table = qualifier.is_none_or(|qualifier| {
-            folded(&qualifier.value, qualifier.quote_style.is_some()) == self.table
-        });
-        (names_table && !shadowed).then(|| column.to_owned())
+        let names_table =
+            qualifier.is_none_or(|qualifier| stored_ident_name(qualifier) == self.table);
+        (names_table && !shadowed).then(|| String::from(column.as_ref()))
     }
 
     /// The member table's column `expression` names.
@@ -1836,6 +1831,74 @@ mod tests {
             term(&database, notes, &written, "outsider"),
             Err(Error::NotATerm(_))
         ));
+    }
+
+    #[test]
+    fn a_term_names_each_column_and_table_as_postgresql_stores_it() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE Team_Members (TeamId INTEGER, UserId TEXT, \"Kind\" TEXT,
+                 PRIMARY KEY (TeamId, UserId));
+             CREATE TABLE Notes (Id INTEGER PRIMARY KEY, TeamId INTEGER);
+             GRANT SELECT ON Notes, Team_Members TO app;",
+        )
+        .expect("the schema parses");
+        let notes = table(&database, "Notes");
+        let row: Image = [
+            ("teamid".into(), Some("1".into())),
+            ("userid".into(), Some("alice".into())),
+            ("Kind".into(), Some("staff".into())),
+        ]
+        .into_iter()
+        .collect();
+        for written in [
+            "TeamId IN (SELECT TeamId FROM team_members \
+             WHERE UserId = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
+            "teamid IN (SELECT teamid FROM TEAM_MEMBERS \
+             WHERE userid = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
+            "EXISTS (SELECT 1 FROM Team_Members WHERE Team_Members.TeamId = Notes.TeamId \
+             AND team_members.UserId = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
+        ] {
+            let described = term(&database, notes, &filter(written), "app")
+                .unwrap_or_else(|error| panic!("{written}: {error:?}"));
+            assert_eq!(described.member().name(), "team_members", "{written}");
+            assert_eq!(
+                described.pairs(),
+                [("teamid".into(), "teamid".into())],
+                "{written}"
+            );
+            let compared: Vec<String> = described
+                .comparisons(&database, &deployment())
+                .expect("the member row is read")
+                .iter()
+                .map(|comparison| match comparison.operands() {
+                    ComparisonOperands::Caller { column, .. } => {
+                        column.stored_column_name().into_owned()
+                    }
+                    other => panic!("unexpected comparison {other:?}"),
+                })
+                .collect();
+            assert_eq!(compared, ["userid"], "{written}");
+            let concerns = |user| {
+                described
+                    .member()
+                    .concerns(&database, &deployment(), &caller(user), &row)
+                    .expect("the relevance evaluates")
+            };
+            assert!(concerns("alice"), "{written}: {:?}", described.member());
+            assert!(!concerns("bob"), "{written}: {:?}", described.member());
+        }
+        for refused in [
+            "\"TeamId\" IN (SELECT \"TeamId\" FROM team_members \
+             WHERE \"UserId\" = current_setting('app.user_id', true))",
+            "TeamId IN (SELECT TeamId FROM team_members WHERE Kind = 'staff')",
+        ] {
+            let described = term(&database, notes, &filter(refused), "app");
+            assert!(
+                matches!(described, Err(Error::NotATerm(_))),
+                "{refused}: {described:?}"
+            );
+        }
     }
 
     #[test]
