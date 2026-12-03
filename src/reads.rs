@@ -1,0 +1,1380 @@
+use alloc::{
+    borrow::{Cow, ToOwned},
+    boxed::Box,
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::{fmt, mem, ops::ControlFlow, ptr};
+
+use sql_traits::prelude::*;
+use sqlparser::{
+    ast::{
+        BinaryOperator, Expr, FunctionArguments, FunctionSecurity, GroupByExpr, Ident, InTarget,
+        JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+        SetExpr, Statement as SqlStatement, TableFactor, TableWithJoins, Value, Visit, Visitor,
+        visit_expressions_mut,
+    },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
+
+use crate::{
+    Error, Image, Request, Statement,
+    judge::{acting_role_read, truth},
+};
+
+/// One place a statement's policies read a table, with the condition a row of
+/// that table must meet before the read sees it.
+pub struct Read<'db, DB: DatabaseLike> {
+    table: &'db DB::Table,
+    relevance: Option<String>,
+}
+
+impl<'db, DB: DatabaseLike> Read<'db, DB> {
+    /// The table read.
+    #[must_use]
+    pub fn table(&self) -> &'db DB::Table {
+        self.table
+    }
+
+    /// The conjuncts of the read's `WHERE` and inner join `ON` that mention
+    /// only the read table's columns and the session, as one predicate over
+    /// the table's columns, absent when none does.
+    #[must_use]
+    pub fn relevance(&self) -> Option<&str> {
+        self.relevance.as_deref()
+    }
+
+    /// Whether `row` of the read table may reach the read when `request`
+    /// runs it, so that inserting or deleting the row may change what
+    /// `request` sees through the policies.
+    ///
+    /// Answers `false` only when the row and the request settle the
+    /// relevance false or `NULL`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the schema cannot evaluate the relevance.
+    pub fn concerns(
+        &self,
+        database: &DB,
+        deployment: &Deployment,
+        request: &Request,
+        row: &Image,
+    ) -> Result<bool, Error> {
+        let Some(relevance) = &self.relevance else {
+            return Ok(true);
+        };
+        let truth = truth(database, deployment, self.table, relevance, request, row)?;
+        Ok(truth.outcomes.truth || truth.raising != Raising::Never)
+    }
+}
+
+impl<DB: DatabaseLike> fmt::Debug for Read<'_, DB> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Read")
+            .field("table", &self.table.table_name())
+            .field("relevance", &self.relevance)
+            .finish()
+    }
+}
+
+/// Every read of a table the gates of `statement` on `table` make when
+/// `role` acts, one per place a table is read.
+///
+/// The walk enters every subquery of the gates' policies, the body of every
+/// helper they call and the `SELECT` policies of every table read where they
+/// apply to the reader, who is `role` in a policy, the owner in a
+/// `SECURITY DEFINER` body and the owner of a view not marked
+/// `security_invoker`. A table a helper body reads where the walk cannot
+/// place the read is listed with no relevance.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the role is not declared, a read names no
+/// relation the schema holds, or a definer helper or view has no known owner.
+pub fn reads<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &'db DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Result<Vec<Read<'db, DB>>, Error> {
+    let role = database
+        .role(role)
+        .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+    let mut walk = Walk {
+        database,
+        reads: Vec::new(),
+        tables: vec![table],
+        functions: Vec::new(),
+    };
+    let scope = Scope {
+        reader: ActingRole::Declared(role),
+        definer: None,
+        path: None,
+    };
+    if let RowSecurity::Gated(gates) =
+        table.row_security(statement.row_statement(), role, database)?
+    {
+        for term in gates
+            .iter()
+            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+        {
+            walk.expression(term.expression().expression(), scope)?;
+        }
+    }
+    let mut distinct: Vec<Read<'db, DB>> = Vec::with_capacity(walk.reads.len());
+    for read in walk.reads {
+        if !distinct
+            .iter()
+            .any(|kept| ptr::eq(kept.table, read.table) && kept.relevance == read.relevance)
+        {
+            distinct.push(read);
+        }
+    }
+    Ok(distinct)
+}
+
+/// Who reads a table's rows where the walk stands, and what `current_user`
+/// answers there.
+struct Scope<'s, 'db, DB: DatabaseLike> {
+    /// The role whose row policies filter a read.
+    reader: ActingRole<'db, DB::Role>,
+    /// The owner a `SECURITY DEFINER` body runs as, absent where
+    /// `current_user` reads the request's role.
+    definer: Option<&'db str>,
+    /// The `search_path` a helper body pins, absent where the database's
+    /// path resolves names.
+    path: Option<&'s [(Cow<'db, str>, bool)]>,
+}
+
+#[expect(
+    clippy::expl_impl_clone_on_copy,
+    reason = "a derive would bound `DB` by `Clone`"
+)]
+impl<DB: DatabaseLike> Clone for Scope<'_, '_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: DatabaseLike> Copy for Scope<'_, '_, DB> {}
+
+/// The reads found so far and what the walk stands inside.
+struct Walk<'db, DB: DatabaseLike> {
+    database: &'db DB,
+    reads: Vec<Read<'db, DB>>,
+    /// Tables whose policies the walk expands, which it does not enter again.
+    tables: Vec<&'db DB::Table>,
+    /// Helpers whose bodies the walk reads, which it does not enter again.
+    functions: Vec<&'db DB::Function>,
+}
+
+/// One relation a `FROM` clause names, as its columns are told apart.
+struct Item<'a> {
+    /// The name the clause qualifies the item's columns with.
+    qualifier: Option<&'a Ident>,
+    /// The name of the relation, which qualifies its columns without an alias.
+    name: Option<&'a str>,
+    /// The item's columns, absent when the walk does not know them.
+    columns: Option<Vec<&'a str>>,
+}
+
+impl<'db, DB: DatabaseLike> Walk<'db, DB> {
+    /// Walks every query and call inside `expression`.
+    fn expression(&mut self, expression: &Expr, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+        let ctes = cte_names(expression);
+        let mut visitor = Visiting {
+            walk: self,
+            scope,
+            ctes: &ctes,
+        };
+        match expression.visit(&mut visitor) {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// Walks every query and call inside `query`.
+    fn query(&mut self, query: &Query, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+        let ctes = cte_names(query);
+        let mut visitor = Visiting {
+            walk: self,
+            scope,
+            ctes: &ctes,
+        };
+        match query.visit(&mut visitor) {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// Records every table `select` reads directly, each with the conjuncts
+    /// that filter its rows alone.
+    fn select(
+        &mut self,
+        select: &Select,
+        scope: Scope<'_, 'db, DB>,
+        ctes: &BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let mut shared: Vec<&Expr> = Vec::new();
+        if let Some(selection) = &select.selection {
+            conjuncts(selection, &mut shared);
+        }
+        let mut factors: Vec<Factor<'_>> = Vec::new();
+        for from in &select.from {
+            flatten(from, &mut factors, &mut shared);
+        }
+        let mut relations = Vec::with_capacity(factors.len());
+        for each in &factors {
+            relations.push(self.relation(each.relation, scope, ctes)?);
+        }
+        let items: Vec<Item<'_>> = factors
+            .iter()
+            .zip(&relations)
+            .map(|(each, relation)| item(self.database, each.relation, *relation))
+            .collect::<Result<_, _>>()?;
+        for (position, (each, relation)) in factors.iter().zip(relations).enumerate() {
+            match relation {
+                Some(Relation::Table(table)) => {
+                    // A row an outer join drops still leaves a row padded with
+                    // `NULL`, which the `WHERE` judges in its place.
+                    let filtering = if each.nullable { &[][..] } else { &shared[..] };
+                    let mut relevant = Vec::new();
+                    for conjunct in filtering.iter().chain(&each.own) {
+                        let conjunct = (*conjunct).clone();
+                        if let Some(conjunct) =
+                            self.attributed(conjunct, &items, position, scope)?
+                        {
+                            relevant.push(conjunct);
+                        }
+                    }
+                    self.reads.push(Read {
+                        table,
+                        relevance: conjunction(&relevant),
+                    });
+                    self.policies(table, scope)?;
+                }
+                Some(Relation::View(view)) => self.view(view, scope)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The relation a `FROM` item names, absent for a `WITH` name, a call, a
+    /// subquery or any other item that names none.
+    fn relation(
+        &self,
+        factor: &TableFactor,
+        scope: Scope<'_, 'db, DB>,
+        ctes: &BTreeSet<String>,
+    ) -> Result<Option<Relation<'db, DB>>, Error> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return Ok(None);
+        };
+        let Some(target) = target(name) else {
+            return Err(Error::UnresolvedRelation(name.to_string()));
+        };
+        if target.schema().is_none()
+            && ctes.contains(&folded(target.name(), target.name_is_quoted()))
+        {
+            return Ok(None);
+        }
+        let relation = match scope.path {
+            Some(path) => self.database.resolve_target_relation_on_path(
+                target,
+                path,
+                IdentifierCase::AsWritten,
+            )?,
+            None => self
+                .database
+                .resolve_target_relation(target, IdentifierCase::AsWritten)?,
+        };
+        relation
+            .map(Some)
+            .ok_or_else(|| Error::UnresolvedRelation(name.to_string()))
+    }
+
+    /// Walks the `SELECT` policies `table` applies to the scope's reader.
+    fn policies(&mut self, table: &'db DB::Table, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+        if self.tables.iter().any(|entered| ptr::eq(*entered, table)) {
+            return Ok(());
+        }
+        let RowSecurity::Gated(gates) =
+            table.row_security(RowStatement::Select, scope.reader, self.database)?
+        else {
+            return Ok(());
+        };
+        self.tables.push(table);
+        let inner = Scope {
+            path: None,
+            ..scope
+        };
+        let walked = gates
+            .iter()
+            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+            .try_for_each(|term| self.expression(term.expression().expression(), inner));
+        self.tables.pop();
+        walked
+    }
+
+    /// Walks a view's definition as the role that reads its tables.
+    fn view(&mut self, view: &'db DB::View, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+        let reader = if view.is_security_invoker() {
+            scope.reader
+        } else {
+            ActingRole::Declared(
+                view.owner(self.database)?
+                    .and_then(|owner| self.database.role(owner))
+                    .ok_or_else(|| Error::UnsettledOwner(view.view_name().to_owned()))?,
+            )
+        };
+        self.query(
+            view.definition(),
+            Scope {
+                reader,
+                path: None,
+                ..scope
+            },
+        )
+    }
+
+    /// Walks the body of every helper `call` may reach.
+    fn call<'c>(
+        &mut self,
+        call: impl Into<WrittenCall<'c>>,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<(), Error> {
+        let reached: Vec<&'db DB::Function> = self
+            .database
+            .functions_reached_by(call, IdentifierCase::AsWritten)?
+            .collect();
+        reached
+            .into_iter()
+            .try_for_each(|function| self.function(function, scope))
+    }
+
+    /// Walks one helper's body as the role it reads its tables as.
+    fn function(
+        &mut self,
+        function: &'db DB::Function,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<(), Error> {
+        if function.origin(self.database) == CatalogOrigin::Builtin
+            || self
+                .functions
+                .iter()
+                .any(|entered| ptr::eq(*entered, function))
+        {
+            return Ok(());
+        }
+        let (reader, definer) = match function.security_mode() {
+            FunctionSecurity::Definer => {
+                let owner = function
+                    .owner(self.database)?
+                    .ok_or_else(|| Error::UnsettledOwner(function.name().to_owned()))?;
+                let role = self
+                    .database
+                    .role(owner)
+                    .ok_or_else(|| Error::UndeclaredRole(owner.to_owned()))?;
+                (ActingRole::Declared(role), Some(owner))
+            }
+            FunctionSecurity::Invoker => (scope.reader, scope.definer),
+        };
+        let path = function.search_path(self.database)?;
+        let body = Scope {
+            reader,
+            definer,
+            path: path.as_deref(),
+        };
+        self.functions.push(function);
+        let first = self.reads.len();
+        let walked = self.body(function, body);
+        if walked.is_ok() {
+            // A table the body reads where the walk placed no read is still read.
+            for table in function.referenced_tables(self.database)? {
+                if !self.reads[first..]
+                    .iter()
+                    .any(|read| ptr::eq(read.table, table))
+                {
+                    self.reads.push(Read {
+                        table,
+                        relevance: None,
+                    });
+                    self.policies(table, body)?;
+                }
+            }
+        }
+        self.functions.pop();
+        walked
+    }
+
+    /// Walks the statements of a body, or the helpers it calls when its
+    /// language is not SQL.
+    fn body(
+        &mut self,
+        function: &'db DB::Function,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<(), Error> {
+        if !function
+            .language()
+            .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
+        {
+            for called in function.referenced_functions(self.database)? {
+                self.function(called, scope)?;
+            }
+            return Ok(());
+        }
+        if let Some(expression) = function.body_expression(self.database)? {
+            return self.expression(&expression, scope);
+        }
+        if let Some(statements) = function.atomic_statements(self.database)? {
+            return statements
+                .iter()
+                .filter_map(|statement| match statement {
+                    SqlStatement::Query(query) => Some(query),
+                    _ => None,
+                })
+                .try_for_each(|query| self.query(query, scope));
+        }
+        let Some(text) = function.body() else {
+            return Ok(());
+        };
+        for statement in Parser::parse_sql(&PostgreSqlDialect {}, text)? {
+            if let SqlStatement::Query(query) = statement {
+                self.query(&query, scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `conjunct` over the columns of `items[position]` and the session
+    /// alone, each column bare and the helpers it calls inlined where they
+    /// return a session expression, absent when it reads anything else.
+    fn attributed(
+        &self,
+        mut conjunct: Expr,
+        items: &[Item<'_>],
+        position: usize,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<Option<Expr>, Error> {
+        let mut failure = None;
+        let outcome = visit_expressions_mut(&mut conjunct, |expression| {
+            match self.session(expression, items, position, scope) {
+                Ok(true) => ControlFlow::Continue(()),
+                Ok(false) => ControlFlow::Break(()),
+                Err(error) => {
+                    failure = Some(error);
+                    ControlFlow::Break(())
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(outcome.is_continue().then_some(conjunct))
+    }
+
+    /// Rewrites one node of a conjunct whose children are already rewritten,
+    /// answering whether the node reads only the item's columns and the
+    /// session.
+    fn session(
+        &self,
+        expression: &mut Expr,
+        items: &[Item<'_>],
+        position: usize,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<bool, Error> {
+        match expression {
+            Expr::Identifier(name) => {
+                let Some(column) = column_of(items, position, None, name) else {
+                    return Ok(false);
+                };
+                *expression = Expr::Identifier(Ident::with_quote('"', column));
+            }
+            Expr::CompoundIdentifier(parts) => {
+                let [.., qualifier, name] = parts.as_slice() else {
+                    return Ok(false);
+                };
+                let Some(column) = column_of(items, position, Some(qualifier), name) else {
+                    return Ok(false);
+                };
+                *expression = Expr::Identifier(Ident::with_quote('"', column));
+            }
+            Expr::Function(_) if acting_role_read(expression) => {
+                if let Some(owner) = scope.definer {
+                    *expression = Expr::Value(Value::SingleQuotedString(owner.into()).into());
+                }
+            }
+            Expr::Function(call) => {
+                let reached: Vec<&'db DB::Function> = self
+                    .database
+                    .functions_reached_by(&*call, IdentifierCase::AsWritten)?
+                    .filter(|function| function.origin(self.database) != CatalogOrigin::Builtin)
+                    .collect();
+                match reached.as_slice() {
+                    [] => {}
+                    [function] if no_arguments(&call.args) => {
+                        match self.inlined(function, scope)? {
+                            Some(inlined) => *expression = Expr::Nested(Box::new(inlined)),
+                            None if self.reads_no_table(function)? => {}
+                            None => return Ok(false),
+                        }
+                    }
+                    reached => {
+                        for function in reached {
+                            if !self.reads_no_table(function)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Subquery(query) => {
+                let Some(projected) = projection(query) else {
+                    return Ok(false);
+                };
+                *expression = Expr::Nested(Box::new(projected));
+            }
+            Expr::Exists { .. }
+            | Expr::In {
+                target: InTarget::Subquery(_) | InTarget::Table { .. },
+                ..
+            } => return Ok(false),
+            Expr::Value(value) if matches!(value.value, Value::Placeholder(_)) => return Ok(false),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// The expression an argument-less SQL helper returns, over the session
+    /// alone, absent when its body is anything but `SELECT <expression>` or
+    /// `RETURN <expression>`.
+    fn inlined(
+        &self,
+        function: &'db DB::Function,
+        scope: Scope<'_, 'db, DB>,
+    ) -> Result<Option<Expr>, Error> {
+        if !function
+            .language()
+            .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
+            || !function.accepts_argument_count(0)
+        {
+            return Ok(None);
+        }
+        let returned = if let Some(expression) = function.body_expression(self.database)? {
+            expression.into_owned()
+        } else {
+            let Some(text) = function.body() else {
+                return Ok(None);
+            };
+            let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, text)?;
+            let [SqlStatement::Query(query)] = statements.as_mut_slice() else {
+                return Ok(None);
+            };
+            let Some(projected) = projection(query) else {
+                return Ok(None);
+            };
+            projected
+        };
+        let body = Scope {
+            definer: match function.security_mode() {
+                FunctionSecurity::Definer => function.owner(self.database)?,
+                FunctionSecurity::Invoker => scope.definer,
+            },
+            ..scope
+        };
+        self.attributed(returned, &[], 0, body)
+    }
+
+    /// Whether a helper and every helper it calls read no table.
+    fn reads_no_table(&self, function: &'db DB::Function) -> Result<bool, Error> {
+        let mut pending = vec![function];
+        let mut seen: Vec<&'db DB::Function> = Vec::new();
+        while let Some(function) = pending.pop() {
+            if function.origin(self.database) == CatalogOrigin::Builtin
+                || seen.iter().any(|entered| ptr::eq(*entered, function))
+            {
+                continue;
+            }
+            seen.push(function);
+            if !function.referenced_tables(self.database)?.is_empty() {
+                return Ok(false);
+            }
+            pending.extend(function.referenced_functions(self.database)?);
+        }
+        Ok(true)
+    }
+}
+
+/// Visits every query and call, handing each to the walk.
+struct Visiting<'v, 's, 'db, DB: DatabaseLike> {
+    walk: &'v mut Walk<'db, DB>,
+    scope: Scope<'s, 'db, DB>,
+    ctes: &'v BTreeSet<String>,
+}
+
+impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
+    type Break = Error;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut selects = Vec::new();
+        set_selects(&query.body, &mut selects);
+        for select in selects {
+            if let Err(error) = self.walk.select(select, self.scope, self.ctes) {
+                return ControlFlow::Break(error);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(call) = expression
+            && !acting_role_read(expression)
+            && let Err(error) = self.walk.call(call, self.scope)
+        {
+            return ControlFlow::Break(error);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if let Some(call) = WrittenCall::relation(factor)
+            && let Err(error) = self.walk.call(call, self.scope)
+        {
+            return ControlFlow::Break(error);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The selects a set expression combines, not entering nested queries, which
+/// the visitor reaches on its own.
+fn set_selects<'q>(body: &'q SetExpr, selects: &mut Vec<&'q Select>) {
+    match body {
+        SetExpr::Select(select) => selects.push(select),
+        SetExpr::SetOperation { left, right, .. } => {
+            set_selects(left, selects);
+            set_selects(right, selects);
+        }
+        _ => {}
+    }
+}
+
+/// Every name a `WITH` clause binds anywhere inside `node`.
+fn cte_names<V: Visit>(node: &V) -> BTreeSet<String> {
+    struct Names(BTreeSet<String>);
+
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    let name = &cte.alias.name;
+                    self.0
+                        .insert(folded(&name.value, name.quote_style.is_some()));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut names = Names(BTreeSet::new());
+    let _ = node.visit(&mut names);
+    names.0
+}
+
+/// Every top-level conjunct of `expression`.
+fn conjuncts<'e>(expression: &'e Expr, into: &mut Vec<&'e Expr>) {
+    match expression {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            conjuncts(left, into);
+            conjuncts(right, into);
+        }
+        Expr::Nested(inner) => conjuncts(inner, into),
+        _ => into.push(expression),
+    }
+}
+
+/// One `FROM` item with the `ON` conjuncts that filter it alone.
+struct Factor<'f> {
+    relation: &'f TableFactor,
+    own: Vec<&'f Expr>,
+    /// Whether an outer join pads the item with `NULL` where it matches
+    /// nothing.
+    nullable: bool,
+}
+
+/// The `FROM` items of one list entry, the conjuncts of inner joins going to
+/// every item and those of a left join to the item it joins.
+fn flatten<'f>(
+    from: &'f TableWithJoins,
+    factors: &mut Vec<Factor<'f>>,
+    shared: &mut Vec<&'f Expr>,
+) {
+    let start = factors.len();
+    factor(&from.relation, factors);
+    for join in &from.joins {
+        let mut own = Vec::new();
+        let (preceding, joined) = match &join.join_operator {
+            JoinOperator::Join(JoinConstraint::On(on))
+            | JoinOperator::Inner(JoinConstraint::On(on)) => {
+                conjuncts(on, shared);
+                (false, false)
+            }
+            JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+                if let JoinConstraint::On(on) = constraint {
+                    conjuncts(on, &mut own);
+                }
+                (false, true)
+            }
+            JoinOperator::Right(_) | JoinOperator::RightOuter(_) => (true, false),
+            JoinOperator::FullOuter(_) => (true, true),
+            JoinOperator::OuterApply => (false, true),
+            _ => (false, false),
+        };
+        let first = factors.len();
+        factor(&join.relation, factors);
+        if preceding {
+            for each in &mut factors[start..first] {
+                each.nullable = true;
+            }
+        }
+        if joined {
+            for each in &mut factors[first..] {
+                each.nullable = true;
+            }
+        }
+        if let Some(each) = factors.get_mut(first) {
+            each.own.extend(own);
+        }
+    }
+}
+
+/// One `FROM` item, a parenthesised join entering its items with none of
+/// its `ON` conjuncts.
+fn factor<'f>(relation: &'f TableFactor, factors: &mut Vec<Factor<'f>>) {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = relation
+    {
+        flatten(table_with_joins, factors, &mut Vec::new());
+    } else {
+        factors.push(Factor {
+            relation,
+            own: Vec::new(),
+            nullable: false,
+        });
+    }
+}
+
+/// How a `FROM` item's columns are told apart.
+fn item<'a, DB: DatabaseLike>(
+    database: &'a DB,
+    factor: &'a TableFactor,
+    relation: Option<Relation<'a, DB>>,
+) -> Result<Item<'a>, Error> {
+    let alias = match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. } => alias.as_ref(),
+        _ => None,
+    };
+    let name = match factor {
+        TableFactor::Table { name, .. } | TableFactor::Function { name, .. } => name
+            .0
+            .last()
+            .and_then(ObjectNamePart::as_ident)
+            .map(|ident| ident.value.as_str()),
+        _ => None,
+    };
+    let columns = match relation {
+        Some(Relation::Table(table)) => Some(
+            table
+                .columns(database)?
+                .map(ColumnLike::column_name)
+                .collect(),
+        ),
+        _ => None,
+    };
+    Ok(Item {
+        qualifier: alias.map(|alias| &alias.name),
+        name,
+        columns,
+    })
+}
+
+/// The stored name of the column `name` reaches in `items[position]`, absent
+/// when it reaches another item, an outer query, an argument or nothing the
+/// walk can tell.
+fn column_of(
+    items: &[Item<'_>],
+    position: usize,
+    qualifier: Option<&Ident>,
+    name: &Ident,
+) -> Option<String> {
+    let item = items.get(position)?;
+    let columns = item.columns.as_ref()?;
+    let wanted = folded(&name.value, name.quote_style.is_some());
+    let column = *columns.iter().find(|column| **column == wanted)?;
+    if let Some(qualifier) = qualifier {
+        let wanted = folded(&qualifier.value, qualifier.quote_style.is_some());
+        let names_item = match item.qualifier {
+            Some(alias) => folded(&alias.value, alias.quote_style.is_some()) == wanted,
+            None => item.name.is_some_and(|name| name == wanted),
+        };
+        names_item.then(|| column.to_owned())
+    } else {
+        let elsewhere = items.iter().enumerate().any(|(other, item)| {
+            other != position
+                && item
+                    .columns
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(&column))
+        });
+        (!elsewhere).then(|| column.to_owned())
+    }
+}
+
+/// Takes the expression a `SELECT` with no `FROM` returns out of `query`,
+/// absent for any other query.
+fn projection(query: &mut Query) -> Option<Expr> {
+    if query.with.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return None;
+    };
+    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
+        return None;
+    }
+    match select.projection.as_mut_slice() {
+        [
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            },
+        ] => Some(mem::replace(expression, Expr::Value(Value::Null.into()))),
+        _ => None,
+    }
+}
+
+/// Whether a call passes no argument.
+fn no_arguments(arguments: &FunctionArguments) -> bool {
+    match arguments {
+        FunctionArguments::None => true,
+        FunctionArguments::List(list) => list.args.is_empty(),
+        FunctionArguments::Subquery(_) => false,
+    }
+}
+
+/// The conjunction of `conjuncts`, absent when there is none.
+fn conjunction(conjuncts: &[Expr]) -> Option<String> {
+    let mut rendered = conjuncts.iter().map(|conjunct| format!("({conjunct})"));
+    let first = rendered.next()?;
+    Some(rendered.fold(first, |conjunction, conjunct| {
+        format!("{conjunction} AND {conjunct}")
+    }))
+}
+
+/// The name a relation reference names, absent for a name built at run time
+/// or of more than two parts.
+fn target(name: &ObjectName) -> Option<TargetName<'_>> {
+    match name.0.as_slice() {
+        [table] => {
+            let table = table.as_ident()?;
+            Some(TargetName::new(&table.value, table.quote_style.is_some()))
+        }
+        [schema, table] => {
+            let (schema, table) = (schema.as_ident()?, table.as_ident()?);
+            Some(
+                TargetName::new(&table.value, table.quote_style.is_some())
+                    .with_schema(&schema.value, schema.quote_style.is_some()),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// An identifier as PostgreSQL stores it, folded to lower case unless quoted.
+fn folded(name: &str, quoted: bool) -> String {
+    if quoted {
+        name.to_owned()
+    } else {
+        name.to_lowercase()
+    }
+}
+
+/// A membership filter on a table, which admits a row when some row of the
+/// member table holds the row's values in its paired columns and meets the
+/// member read's relevance.
+#[derive(Debug)]
+pub struct Term<'db, DB: DatabaseLike> {
+    member: Read<'db, DB>,
+    pairs: Vec<(String, String)>,
+}
+
+impl<'db, DB: DatabaseLike> Term<'db, DB> {
+    /// The read of the member table, whose relevance holds every condition
+    /// on the member row beside the pairs.
+    #[must_use]
+    pub fn member(&self) -> &Read<'db, DB> {
+        &self.member
+    }
+
+    /// Each column of the filtered table with the member column it must
+    /// equal, as the filter writes them.
+    #[must_use]
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+}
+
+/// Describes `expression`, a filter on `table` read when `role` acts, written
+/// `columns IN (SELECT member_columns FROM member WHERE …)` or
+/// `EXISTS (SELECT … FROM member WHERE member.column = table.column AND …)`.
+///
+/// Every condition of the subquery other than the pairs must read only the
+/// member row and the session, and the member table's own policies must not
+/// filter it for `role`, so that the description is the whole filter.
+///
+/// # Errors
+///
+/// Returns [`Error::NotATerm`] for any other expression, and an [`Error`]
+/// when the role is not declared or the schema cannot answer.
+pub fn term<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &'db DB::Table,
+    expression: &Expr,
+    role: &str,
+) -> Result<Term<'db, DB>, Error> {
+    let role = database
+        .role(role)
+        .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+    let (outer, select, from) = membership(expression)?;
+    let walk = Walk {
+        database,
+        reads: Vec::new(),
+        tables: Vec::new(),
+        functions: Vec::new(),
+    };
+    let scope = Scope {
+        reader: ActingRole::Declared(role),
+        definer: None,
+        path: None,
+    };
+    let relation = walk.relation(from, scope, &BTreeSet::new())?;
+    let Some(Relation::Table(member)) = relation else {
+        return Err(Error::NotATerm("the subquery reads no table"));
+    };
+    if matches!(
+        member.row_security(RowStatement::Select, role, database)?,
+        RowSecurity::Gated(_)
+    ) {
+        return Err(Error::NotATerm(
+            "the member table's own policies filter its rows",
+        ));
+    }
+    let naming = Naming {
+        table: table.table_name(),
+        columns: table
+            .columns(database)?
+            .map(ColumnLike::column_name)
+            .collect(),
+        items: [item(database, from, relation)?],
+    };
+    let mut pairs = Vec::new();
+    if let Some(outer) = outer {
+        let written: Vec<&Expr> = match outer {
+            Expr::Tuple(columns) => columns.iter().collect(),
+            column => vec![column],
+        };
+        if written.len() != select.projection.len() {
+            return Err(Error::NotATerm(
+                "the subquery returns another number of columns",
+            ));
+        }
+        for (outer, projected) in written.into_iter().zip(&select.projection) {
+            let (Some(outer), SelectItem::UnnamedExpr(projected)) =
+                (naming.outer(outer, false), projected)
+            else {
+                return Err(Error::NotATerm("a compared value is no column"));
+            };
+            let Some(member) = naming.member(projected) else {
+                return Err(Error::NotATerm("a returned value is no member column"));
+            };
+            pairs.push((outer, member));
+        }
+    }
+    let mut written = Vec::new();
+    if let Some(selection) = &select.selection {
+        conjuncts(selection, &mut written);
+    }
+    let mut relevant = Vec::new();
+    for conjunct in written {
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = conjunct
+        {
+            let paired = match (naming.member(left), naming.outer(right, true)) {
+                (Some(member), Some(outer)) => Some((outer, member)),
+                _ => naming.outer(left, true).zip(naming.member(right)),
+            };
+            if let Some(pair) = paired {
+                pairs.push(pair);
+                continue;
+            }
+        }
+        let Some(conjunct) = walk.attributed(conjunct.clone(), &naming.items, 0, scope)? else {
+            return Err(Error::NotATerm(
+                "a condition reads more than the member row and the session",
+            ));
+        };
+        relevant.push(conjunct);
+    }
+    if pairs.is_empty() {
+        return Err(Error::NotATerm("no member column is paired with a column"));
+    }
+    Ok(Term {
+        member: Read {
+            table: member,
+            relevance: conjunction(&relevant),
+        },
+        pairs,
+    })
+}
+
+/// The column list a membership filter compares, absent for `EXISTS`, with
+/// the subquery's `SELECT` and the one relation it reads.
+fn membership(expression: &Expr) -> Result<(Option<&Expr>, &Select, &TableFactor), Error> {
+    let mut expression = expression;
+    while let Expr::Nested(inner) = expression {
+        expression = inner;
+    }
+    let (outer, query) = match expression {
+        Expr::In {
+            expr,
+            target: InTarget::Subquery(query),
+            negated: false,
+            ..
+        } => (Some(expr.as_ref()), query),
+        Expr::Exists {
+            subquery,
+            negated: false,
+        } => (None, subquery),
+        _ => {
+            return Err(Error::NotATerm(
+                "neither `IN (SELECT …)` nor `EXISTS (SELECT …)`",
+            ));
+        }
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(Error::NotATerm("the subquery combines several queries"));
+    };
+    if query.with.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || select.having.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
+    {
+        return Err(Error::NotATerm(
+            "the subquery groups, limits or names a `WITH` query",
+        ));
+    }
+    let [from] = select.from.as_slice() else {
+        return Err(Error::NotATerm(
+            "the subquery reads other than one relation",
+        ));
+    };
+    if !from.joins.is_empty() {
+        return Err(Error::NotATerm("the subquery joins"));
+    }
+    Ok((outer, select, &from.relation))
+}
+
+/// The columns of the filtered table and of the member table a membership
+/// filter names.
+struct Naming<'a> {
+    table: &'a str,
+    columns: Vec<&'a str>,
+    items: [Item<'a>; 1],
+}
+
+impl Naming<'_> {
+    /// The filtered table's column `expression` names, read `inside` the
+    /// subquery where a bare name reaches the member table first.
+    fn outer(&self, expression: &Expr, inside: bool) -> Option<String> {
+        let (qualifier, name) = match expression {
+            Expr::Identifier(name) => (None, name),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [.., qualifier, name] => (Some(qualifier), name),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let wanted = folded(&name.value, name.quote_style.is_some());
+        let column = *self.columns.iter().find(|column| **column == wanted)?;
+        let shadowed = inside && column_of(&self.items, 0, qualifier, name).is_some();
+        let names_table = qualifier.is_none_or(|qualifier| {
+            folded(&qualifier.value, qualifier.quote_style.is_some()) == self.table
+        });
+        (names_table && !shadowed).then(|| column.to_owned())
+    }
+
+    /// The member table's column `expression` names.
+    fn member(&self, expression: &Expr) -> Option<String> {
+        match expression {
+            Expr::Identifier(name) => column_of(&self.items, 0, None, name),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [.., qualifier, name] => column_of(&self.items, 0, Some(qualifier), name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeMap, vec};
+
+    use sqlparser::ast::DataType;
+
+    use super::*;
+
+    const SCHEMA: &str = "
+        CREATE ROLE app;
+        CREATE ROLE helper_owner BYPASSRLS;
+        CREATE TABLE blocks (user_id TEXT);
+        CREATE TABLE members (team TEXT, user_id TEXT, active BOOLEAN);
+        CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+        CREATE TABLE notes (id INT PRIMARY KEY, team TEXT);
+        CREATE TABLE posts (id INT PRIMARY KEY, team TEXT);
+        GRANT SELECT ON blocks, members, docs, notes, posts TO app;
+        CREATE FUNCTION caller_id() RETURNS TEXT LANGUAGE sql STABLE SECURITY DEFINER
+            AS $$ SELECT NULLIF(current_setting('app.user_id', true), '') $$;
+        CREATE FUNCTION member_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE SECURITY DEFINER
+            AS $$ SELECT m.team FROM members m WHERE m.user_id = (SELECT caller_id()) AND m.active $$;
+        ALTER FUNCTION caller_id() OWNER TO helper_owner;
+        ALTER FUNCTION member_teams() OWNER TO helper_owner;
+        ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE posts ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY unblocked ON members
+            USING (NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = members.user_id));
+        CREATE POLICY team ON docs USING (EXISTS (SELECT 1 FROM members m
+            WHERE m.team = docs.team AND m.user_id = current_setting('app.user_id', true)));
+        CREATE POLICY team ON notes USING (team IN (SELECT * FROM member_teams()));
+        CREATE POLICY team ON posts USING (team IN (SELECT team FROM members)
+            OR id IN (SELECT d.id FROM docs d JOIN members m ON m.team = d.team));
+    ";
+
+    const SELECT: Statement<'static> = Statement::Select { columns: &[] };
+
+    fn database() -> ParserDB {
+        ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("the schema parses")
+    }
+
+    fn deployment() -> Deployment {
+        Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                    .expect("a caller setting"),
+            ],
+        )
+        .expect("a deployment")
+    }
+
+    fn table<'d>(database: &'d ParserDB, name: &str) -> &'d <ParserDB as DatabaseLike>::Table {
+        database
+            .tables()
+            .find(|table| table.table_name() == name)
+            .expect("the table exists")
+    }
+
+    fn caller(user: &str) -> Request {
+        Request {
+            role: "app".into(),
+            settings: BTreeMap::from([("app.user_id".into(), user.into())]),
+        }
+    }
+
+    fn member(user: &str, active: &str) -> Image {
+        [
+            ("team".into(), Some("red".into())),
+            ("user_id".into(), Some(user.into())),
+            ("active".into(), Some(active.into())),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn read_of<'r, 'd>(reads: &'r [Read<'d, ParserDB>], name: &str) -> Vec<&'r Read<'d, ParserDB>> {
+        reads
+            .iter()
+            .filter(|read| read.table().table_name() == name)
+            .collect()
+    }
+
+    fn filter(sql: &str) -> Expr {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(sql)
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the filter parses")
+    }
+
+    #[test]
+    fn a_member_row_concerns_only_the_caller_it_names() {
+        let database = database();
+        let reads = reads(&database, table(&database, "docs"), SELECT, "app").expect("reads");
+        let [members] = read_of(&reads, "members")[..] else {
+            panic!("one read of members in {reads:?}");
+        };
+        let row = member("alice", "true");
+        let concerns = |user| {
+            members
+                .concerns(&database, &deployment(), &caller(user), &row)
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice"));
+        assert!(!concerns("bob"));
+    }
+
+    #[test]
+    fn the_policies_of_a_read_table_are_read_too() {
+        let database = database();
+        let reads = reads(&database, table(&database, "docs"), SELECT, "app").expect("reads");
+        let [blocks] = read_of(&reads, "blocks")[..] else {
+            panic!("one read of blocks in {reads:?}");
+        };
+        assert_eq!(blocks.relevance(), None);
+    }
+
+    #[test]
+    fn a_definer_helper_reads_its_tables_as_its_owner_with_its_conditions() {
+        let database = database();
+        let reads = reads(&database, table(&database, "notes"), SELECT, "app").expect("reads");
+        let [members] = read_of(&reads, "members")[..] else {
+            panic!("one read of members in {reads:?}");
+        };
+        // The owner bypasses the policy on members, so blocks is never read.
+        assert!(read_of(&reads, "blocks").is_empty(), "{reads:?}");
+        let concerns = |user, active| {
+            members
+                .concerns(
+                    &database,
+                    &deployment(),
+                    &caller(user),
+                    &member("alice", active),
+                )
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice", "true"));
+        assert!(!concerns("bob", "true"), "{:?}", members.relevance());
+        assert!(!concerns("alice", "false"));
+    }
+
+    #[test]
+    fn an_unfiltered_read_concerns_everyone() {
+        let database = database();
+        let reads = reads(&database, table(&database, "posts"), SELECT, "app").expect("reads");
+        let concerned = read_of(&reads, "members").into_iter().any(|read| {
+            read.relevance().is_none()
+                && read
+                    .concerns(
+                        &database,
+                        &deployment(),
+                        &caller("bob"),
+                        &member("alice", "true"),
+                    )
+                    .expect("the relevance evaluates")
+        });
+        assert!(concerned, "{reads:?}");
+        assert!(!read_of(&reads, "docs").is_empty(), "{reads:?}");
+    }
+
+    #[test]
+    fn an_exists_or_in_filter_over_an_unguarded_table_is_described() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE members (team TEXT, user_id TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON members, docs TO app;",
+        )
+        .expect("the schema parses");
+        let docs = table(&database, "docs");
+        let described = term(
+            &database,
+            docs,
+            &filter(
+                "EXISTS (SELECT 1 FROM members m WHERE m.team = docs.team \
+                 AND m.user_id = current_setting('app.user_id', true))",
+            ),
+            "app",
+        )
+        .expect("a membership filter");
+        assert_eq!(described.member().table().table_name(), "members");
+        assert_eq!(described.pairs(), [("team".into(), "team".into())]);
+        let row: Image = [
+            ("team".into(), Some("red".into())),
+            ("user_id".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let concerns = |user| {
+            described
+                .member()
+                .concerns(&database, &deployment(), &caller(user), &row)
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice"));
+        assert!(!concerns("bob"));
+        let described = term(
+            &database,
+            docs,
+            &filter(
+                "team IN (SELECT team FROM members WHERE user_id = current_setting('app.user_id'))",
+            ),
+            "app",
+        )
+        .expect("a membership filter");
+        assert_eq!(described.pairs(), [("team".into(), "team".into())]);
+    }
+
+    #[test]
+    fn filters_reading_more_than_an_unguarded_member_row_are_refused() {
+        let database = database();
+        let docs = table(&database, "docs");
+        for written in [
+            "team IN (SELECT team FROM members)",
+            "team IN (SELECT b.user_id FROM blocks b JOIN members m ON true)",
+            "id IN (SELECT 1 FROM blocks)",
+            "team = 'red'",
+        ] {
+            let described = term(&database, docs, &filter(written), "app");
+            assert!(
+                matches!(described, Err(Error::NotATerm(_))),
+                "{written}: {described:?}"
+            );
+        }
+    }
+}

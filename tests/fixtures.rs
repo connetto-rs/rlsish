@@ -8,7 +8,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use diesel::{connection::SimpleConnection, pg::PgConnection, prelude::*};
-use rlsish::parity::{Probe, replay};
+use rlsish::parity::{Probe, flips, replay};
 use sql_traits::parity::{Case, Engine, fixtures, identifier};
 use sqlparser::{
     ast::Statement as SqlStatement, dialect::PostgreSqlDialect, parser::Parser as SqlParser,
@@ -141,6 +141,18 @@ fn every_fixture_agrees_with_postgres() {
                 contradiction.probe.statement,
                 contradiction.local,
                 contradiction.residual
+            )
+        }));
+        let uncovered = flips(case, &deployment, &mut database.connection)
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+        failures.extend(uncovered.iter().map(|uncovered| {
+            format!(
+                "{}: deleting {} from {} changes what {} sees in {}, and no read concerns it",
+                case.name,
+                uncovered.deleted,
+                uncovered.deleted_from,
+                uncovered.caller,
+                uncovered.table
             )
         }));
     }

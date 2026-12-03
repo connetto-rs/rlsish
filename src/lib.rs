@@ -6,6 +6,7 @@ extern crate alloc;
 mod error;
 mod image;
 mod judge;
+mod reads;
 mod request;
 mod residual;
 
@@ -15,5 +16,6 @@ pub mod parity;
 pub use error::Error;
 pub use image::Image;
 pub use judge::{Answer, Statement, judge};
+pub use reads::{Read, Term, reads, term};
 pub use request::Request;
 pub use residual::{Residual, ResidualGate, residual};

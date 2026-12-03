@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -7,7 +8,10 @@ use core::{fmt::Write, ops::ControlFlow};
 
 use sql_traits::prelude::*;
 use sqlparser::{
-    ast::{Expr, FunctionArguments, Value, visit_expressions_mut},
+    ast::{
+        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
+        visit_expressions_mut,
+    },
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -192,7 +196,7 @@ pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
 }
 
 /// What `predicate` can evaluate to on the row `image` holds, read by `request`.
-fn truth<DB: DatabaseLike>(
+pub(crate) fn truth<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     table: &DB::Table,
@@ -204,6 +208,19 @@ fn truth<DB: DatabaseLike>(
     let _ = visit_expressions_mut(&mut expression, |expression| {
         if acting_role_read(expression) {
             *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
+        } else if let Some(value) = setting_read(expression).and_then(|name| {
+            request
+                .settings
+                .iter()
+                .find(|(set, _)| set.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        }) {
+            *expression = Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(Expr::Value(Value::SingleQuotedString(value.clone()).into())),
+                data_type: DataType::Text,
+                format: None,
+            };
         }
         ControlFlow::<()>::Continue(())
     });
@@ -226,15 +243,6 @@ fn truth<DB: DatabaseLike>(
             pins.push(pin);
         }
     }
-    for (name, value) in &request.settings {
-        for missing_ok in ["", ", true"] {
-            pins.push(parse(&format!(
-                "current_setting({}{missing_ok}) = {}",
-                quote_literal(name),
-                quote_literal(value)
-            ))?);
-        }
-    }
     let mut assumptions: Vec<Assumption<'_, DB>> = pins
         .iter()
         .map(|pin| Assumption::Expression {
@@ -251,8 +259,41 @@ fn truth<DB: DatabaseLike>(
     )?)
 }
 
+/// The setting `expression` reads when it is `current_setting` of a name
+/// written in place.
+fn setting_read(expression: &Expr) -> Option<&str> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(name))), rest) =
+        list.args.split_first()?
+    else {
+        return None;
+    };
+    let Value::SingleQuotedString(name) = &name.value else {
+        return None;
+    };
+    let plain = match rest {
+        [] => true,
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(flag)))] => {
+            matches!(flag.value, Value::Boolean(_))
+        }
+        _ => false,
+    };
+    (plain
+        && function.name.0.len() == 1
+        && function
+            .name
+            .to_string()
+            .eq_ignore_ascii_case("current_setting"))
+    .then_some(name.as_str())
+}
+
 /// Whether `expression` reads the role the session acts as.
-fn acting_role_read(expression: &Expr) -> bool {
+pub(crate) fn acting_role_read(expression: &Expr) -> bool {
     let Expr::Function(function) = expression else {
         return false;
     };
@@ -275,4 +316,60 @@ pub(crate) fn quote_identifier(name: &str) -> String {
 
 fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeMap, vec};
+
+    use super::*;
+
+    #[test]
+    fn a_setting_read_through_nullif_settles_the_row() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+            GRANT SELECT ON docs TO app;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs
+                USING (owner = NULLIF(current_setting('app.user_id', true), ''));",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value(
+                    "app.user_id",
+                    SettingValue::Caller(sqlparser::ast::DataType::Text),
+                )
+                .expect("a caller setting"),
+            ],
+        )
+        .expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("owner".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let answer = |user: &str| {
+            crate::judge(
+                &database,
+                &deployment,
+                docs,
+                Statement::Select { columns: &["id"] },
+                &Request {
+                    role: "app".into(),
+                    settings: BTreeMap::from([("app.user_id".into(), user.into())]),
+                },
+                Some(&row),
+                None,
+            )
+            .expect("the row is judged")
+        };
+        assert_eq!(answer("alice"), Answer::Allowed);
+        assert_eq!(answer("bob"), Answer::Filtered);
+    }
 }
