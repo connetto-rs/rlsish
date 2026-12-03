@@ -37,3 +37,5 @@ assert_eq!(judge(&database, &deployment, docs, read, &as_user("alice"), Some(&ro
 assert_eq!(judge(&database, &deployment, docs, read, &as_user("bob"), Some(&row), None)?, Answer::Filtered);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+With the `serde` feature, every rule, residual, read and term `rlsish` determines from a schema stores and reloads, its expressions written as SQL text.

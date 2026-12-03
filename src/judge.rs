@@ -98,6 +98,7 @@ impl Statement<'_> {
 
 /// What a statement does to one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Answer {
     /// The read returns the row, or the write changes it.
     Allowed,

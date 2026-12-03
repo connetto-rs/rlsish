@@ -17,6 +17,7 @@ const WATCHERS: &str = "\"rlsish watchers\"";
 /// What PostgreSQL answers for a statement's policies for many watchers of
 /// one role at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SetResidual {
     /// No policy applies.
     Exempt,
@@ -35,6 +36,7 @@ pub enum SetResidual {
 /// in the order of the arrays. A group whose statement errors is answered
 /// watcher by watcher with [`residual`](crate::residual).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SetGates {
     /// The settings PostgreSQL reads on its own, absent when it may read any.
     shared: Option<Vec<String>>,

@@ -13,12 +13,14 @@ use crate::{
 /// What a table's row policies let a read see, as one condition over the
 /// table's own columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Rule {
     /// No policy applies, so the read sees every row.
     Exempt,
     /// PostgreSQL refuses the read with this SQLSTATE.
     Raised(String),
     /// The read sees the rows on which this condition is true.
+    #[cfg_attr(feature = "serde", serde(with = "crate::persisted::boxed"))]
     Condition(Box<Expr>),
 }
 
