@@ -2,7 +2,7 @@ use alloc::string::String;
 
 use sql_traits::errors::{LookupError, RowSecurityError};
 
-/// Why a row could not be judged.
+/// Why rlsish could not answer.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The schema could not answer a lookup.
@@ -23,7 +23,17 @@ pub enum Error {
     /// A gate reads a row version the caller did not supply.
     #[error("the statement needs the {0} row")]
     MissingImage(&'static str),
-    /// A composed policy predicate does not parse back.
+    /// A composed policy predicate or a helper body does not parse.
     #[error(transparent)]
     Predicate(#[from] sqlparser::parser::ParserError),
+    /// A policy or helper reads a relation the schema does not hold.
+    #[error("no relation `{0}` is declared")]
+    UnresolvedRelation(String),
+    /// A `SECURITY DEFINER` helper or a view reads as an owner the schema does
+    /// not name.
+    #[error("`{0}` has no declared owner")]
+    UnsettledOwner(String),
+    /// An expression is no membership filter rlsish describes.
+    #[error("not a membership filter: {0}")]
+    NotATerm(&'static str),
 }

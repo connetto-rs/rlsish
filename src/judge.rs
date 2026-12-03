@@ -196,7 +196,7 @@ pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
 }
 
 /// What `predicate` can evaluate to on the row `image` holds, read by `request`.
-fn truth<DB: DatabaseLike>(
+pub(crate) fn truth<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     table: &DB::Table,
@@ -293,7 +293,7 @@ fn setting_read(expression: &Expr) -> Option<&str> {
 }
 
 /// Whether `expression` reads the role the session acts as.
-fn acting_role_read(expression: &Expr) -> bool {
+pub(crate) fn acting_role_read(expression: &Expr) -> bool {
     let Expr::Function(function) = expression else {
         return false;
     };
