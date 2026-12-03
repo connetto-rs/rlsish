@@ -1,0 +1,223 @@
+use alloc::{boxed::Box, string::String, vec::Vec};
+
+use sql_traits::prelude::*;
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
+
+use crate::{
+    Error, Image, Request, Statement,
+    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parse, predicate, truth},
+};
+
+/// What a table's row policies let a read see, as one condition over the
+/// table's own columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rule {
+    /// No policy applies, so the read sees every row.
+    Exempt,
+    /// PostgreSQL refuses the read with this SQLSTATE.
+    Raised(String),
+    /// The read sees the rows on which this condition is true.
+    Condition(Box<Expr>),
+}
+
+/// The rule the row policies of `table` apply when `role` reads `columns`,
+/// each gate composed as PostgreSQL composes it and the gates joined under
+/// `AND`.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the role is not declared, the schema cannot
+/// answer, or a composed gate does not parse back.
+pub fn read_rule<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    columns: &[&str],
+    role: &str,
+) -> Result<Rule, Error> {
+    let role = database
+        .role(role)
+        .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+    let statement = Statement::Select { columns };
+    if !statement.privileged(database, table, role)? {
+        return Ok(Rule::Raised(INSUFFICIENT_PRIVILEGE.into()));
+    }
+    let gates = match table.row_security(statement.row_statement(), role, database)? {
+        RowSecurity::Exempt(_) => return Ok(Rule::Exempt),
+        RowSecurity::InfiniteRecursion { .. } => {
+            return Ok(Rule::Raised(INFINITE_RECURSION.into()));
+        }
+        RowSecurity::Gated(gates) => gates,
+    };
+    let composed: Vec<String> = gates.iter().map(predicate).collect();
+    Ok(Rule::Condition(Box::new(parse(&composed.join(" AND "))?)))
+}
+
+impl Rule {
+    /// The rule with each clause whose value `request` alone settles
+    /// replaced by that value, every other clause left as written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the schema cannot answer.
+    pub fn settled<DB: DatabaseLike>(
+        &self,
+        database: &DB,
+        deployment: &Deployment,
+        table: &DB::Table,
+        request: &Request,
+    ) -> Result<Self, Error> {
+        let Self::Condition(condition) = self else {
+            return Ok(self.clone());
+        };
+        let unknown = Image::default();
+        let settled = settle(condition, &mut |clause| {
+            let truth = truth(
+                database,
+                deployment,
+                table,
+                clause.clone(),
+                request,
+                &unknown,
+            )?;
+            Ok(match (truth.raising, truth.outcomes) {
+                (Raising::Never, Outcomes::TRUE) => Some(true),
+                (Raising::Never, Outcomes::FALSE) => Some(false),
+                _ => None,
+            })
+        })?;
+        Ok(Self::Condition(Box::new(settled)))
+    }
+}
+
+/// `clause` with each largest part `decide` settles replaced by its value,
+/// read through `AND`, `OR`, `NOT` and parentheses.
+fn settle(
+    clause: &Expr,
+    decide: &mut impl FnMut(&Expr) -> Result<Option<bool>, Error>,
+) -> Result<Expr, Error> {
+    if let Some(value) = decide(clause)? {
+        return Ok(Expr::Value(Value::Boolean(value).into()));
+    }
+    Ok(match clause {
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => Expr::BinaryOp {
+            left: Box::new(settle(left, decide)?),
+            op: op.clone(),
+            right: Box::new(settle(right, decide)?),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(settle(expr, decide)?),
+        },
+        Expr::Nested(inner) => Expr::Nested(Box::new(settle(inner, decide)?)),
+        other => other.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeMap, vec};
+
+    use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+
+    use super::*;
+
+    const SCHEMA: &str = "
+        CREATE ROLE app;
+        CREATE ROLE outsider;
+        CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+        CREATE TABLE notes (id INT PRIMARY KEY);
+        GRANT SELECT ON docs, notes TO app;
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY staff ON docs
+            USING (current_setting('app.kind', true) = 'staff' OR owner = current_setting('app.user_id', true));
+        CREATE POLICY open ON docs AS RESTRICTIVE USING (id > 0);
+    ";
+
+    fn database() -> ParserDB {
+        ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("the schema parses")
+    }
+
+    fn deployment() -> Deployment {
+        Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                    .expect("a caller setting"),
+                SessionSetting::value("app.kind", SettingValue::Scalar(DataType::Text))
+                    .expect("a scalar setting"),
+            ],
+        )
+        .expect("a deployment")
+    }
+
+    fn table<'d>(database: &'d ParserDB, name: &str) -> &'d <ParserDB as DatabaseLike>::Table {
+        database
+            .tables()
+            .find(|table| table.table_name() == name)
+            .expect("the table exists")
+    }
+
+    fn kind(kind: &str) -> Request {
+        Request {
+            role: "app".into(),
+            settings: BTreeMap::from([
+                ("app.user_id".into(), "bob".into()),
+                ("app.kind".into(), kind.into()),
+            ]),
+        }
+    }
+
+    fn condition(sql: &str) -> Rule {
+        Rule::Condition(Box::new(parse(sql).expect("the condition parses")))
+    }
+
+    #[test]
+    fn a_read_rule_composes_permissive_and_restrictive_policies() {
+        let database = database();
+        let rule = read_rule(&database, table(&database, "docs"), &["id"], "app").expect("a rule");
+        assert_eq!(
+            rule,
+            condition(
+                "((current_setting('app.kind', true) = 'staff' OR owner = current_setting('app.user_id', true))) AND (id > 0)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_read_rule_without_policies_or_privilege_says_so() {
+        let database = database();
+        let notes = table(&database, "notes");
+        assert_eq!(
+            read_rule(&database, notes, &["id"], "app").expect("a rule"),
+            Rule::Exempt
+        );
+        assert_eq!(
+            read_rule(&database, notes, &["id"], "outsider").expect("a rule"),
+            Rule::Raised(INSUFFICIENT_PRIVILEGE.into())
+        );
+    }
+
+    #[test]
+    fn a_settled_rule_replaces_only_the_clauses_the_request_decides() {
+        let database = database();
+        let docs = table(&database, "docs");
+        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
+        let settled = |request: &Request| {
+            rule.settled(&database, &deployment(), docs, request)
+                .expect("the rule settles")
+        };
+        assert_eq!(settled(&kind("staff")), condition("true AND (id > 0)"));
+        assert_eq!(
+            settled(&kind("guest")),
+            condition("((false OR owner = current_setting('app.user_id', true))) AND (id > 0)")
+        );
+    }
+}
