@@ -1,5 +1,5 @@
 use alloc::{format, string::String, vec, vec::Vec};
-use core::ops::ControlFlow;
+use core::{borrow::Borrow, ops::ControlFlow};
 
 use sql_traits::prelude::*;
 use sqlparser::ast::visit_expressions_mut;
@@ -29,11 +29,11 @@ pub enum SetResidual {
 /// The gates of a [`SetResidual`] and how its watchers group.
 ///
 /// Each gate's statement runs once per group as the role, in a transaction
-/// of its own with the [`SetGates::shared`] settings of the group set. It
-/// binds the row as `$1` and the [`SetGates::bindings`] arrays after it, each
-/// as `text[]`, and answers one boolean `passes` per watcher, in the order of
-/// the arrays. A group whose statement errors is answered watcher by watcher
-/// with [`residual`](crate::residual).
+/// or savepoint of its own with the [`SetGates::shared`] settings of the
+/// group set. It binds the row as `$1` and the [`SetGates::bindings`] arrays
+/// after it, each as `text[]`, and answers one boolean `passes` per watcher,
+/// in the order of the arrays. A group whose statement errors is answered
+/// watcher by watcher with [`residual`](crate::residual).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetGates {
     /// The settings PostgreSQL reads on its own, absent when it may read any.
@@ -53,12 +53,12 @@ impl SetGates {
     /// `requests` split into the groups one statement answers together, each
     /// group the positions of its requests in order.
     #[must_use]
-    pub fn groups(&self, requests: &[Request]) -> Vec<Vec<usize>> {
+    pub fn groups(&self, requests: &[impl Borrow<Request>]) -> Vec<Vec<usize>> {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (position, request) in requests.iter().enumerate() {
             match groups
                 .iter_mut()
-                .find(|group| self.agree(&requests[group[0]], request))
+                .find(|group| self.agree(requests[group[0]].borrow(), request.borrow()))
             {
                 Some(group) => group.push(position),
                 None => groups.push(vec![position]),
@@ -101,7 +101,7 @@ impl SetGates {
     /// setting the statements read from the list, `None` where a request
     /// does not set it.
     #[must_use]
-    pub fn bindings(&self, requests: &[&Request]) -> Vec<Vec<Option<String>>> {
+    pub fn bindings(&self, requests: &[impl Borrow<Request>]) -> Vec<Vec<Option<String>>> {
         let mut bindings = Vec::with_capacity(self.columns.len() + 1);
         bindings.push(
             (1..=requests.len())
@@ -112,7 +112,7 @@ impl SetGates {
             bindings.push(
                 requests
                     .iter()
-                    .map(|request| value(request, column).map(String::from))
+                    .map(|request| value(request.borrow(), column).map(String::from))
                     .collect(),
             );
         }
@@ -290,9 +290,15 @@ mod tests {
             request("carol", "blue"),
         ];
         assert_eq!(gates.groups(&requests), [vec![0, 1], vec![2]]);
+        let watchers: Vec<&Request> = requests.iter().collect();
+        assert_eq!(gates.groups(&watchers), [vec![0, 1], vec![2]]);
         assert_eq!(gates.shared(&requests[0]), [("App.Tenant", "red")]);
         assert_eq!(
-            gates.bindings(&[&requests[0], &requests[1]]),
+            gates.bindings(&requests[..2]),
+            gates.bindings(&watchers[..2])
+        );
+        assert_eq!(
+            gates.bindings(&watchers[..2]),
             [
                 vec![Some("1".into()), Some("2".into())],
                 vec![Some("alice".into()), Some("bob".into())],
