@@ -2,12 +2,13 @@
 
 use alloc::{
     borrow::ToOwned,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
+use core::ptr;
 
 use diesel::{
     connection::SimpleConnection,
@@ -27,8 +28,9 @@ use sql_traits::{
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{
-    Answer, Image, Request, Residual, ResidualGate, Statement,
+    Answer, Image, Read, Request, Residual, ResidualGate, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE},
+    reads,
 };
 
 mod sql {
@@ -114,6 +116,9 @@ pub enum ParityError {
     /// rlsish could not render a residual.
     #[error(transparent)]
     Rlsish(#[from] crate::Error),
+    /// The case's schema does not parse.
+    #[error("the case schema does not parse: {0}")]
+    Schema(String),
 }
 
 /// Answer `probes` of `case` under `deployment`, `connection` reaching the
@@ -453,10 +458,10 @@ fn resulting(connection: &mut PgConnection, statement: &str) -> Result<Option<Va
         .map(|row| row.row))
 }
 
-/// `row` of `table` as each column's text output spells it.
+/// `row` of `relation`, already quoted, as each column's text output spells it.
 fn image(
     connection: &mut PgConnection,
-    table: &str,
+    relation: &str,
     columns: &[String],
     row: &Value,
 ) -> Result<Image, DieselError> {
@@ -474,8 +479,7 @@ fn image(
     // The case names the table and its columns at runtime.
     let text = diesel::sql_query(format!(
         "SELECT jsonb_build_object({pairs}) AS row \
-         FROM jsonb_populate_record(CAST(NULL AS {}), $1) r",
-        identifier(table)
+         FROM jsonb_populate_record(CAST(NULL AS {relation}), $1) r"
     ))
     .bind::<Jsonb, _>(row)
     .get_result::<JsonbRow>(connection)?;
@@ -531,15 +535,16 @@ impl Run<'_, '_> {
             .collect();
         let reached = Reached::of(target);
         let statement = reached.statement(target.shape);
+        let relation = identifier(name);
         let existing = target
             .existing
             .as_ref()
-            .map(|row| image(self.connection, name, &columns, row))
+            .map(|row| image(self.connection, &relation, &columns, row))
             .transpose()?;
         let resulting = target
             .resulting
             .as_ref()
-            .map(|row| image(self.connection, name, &columns, row))
+            .map(|row| image(self.connection, &relation, &columns, row))
             .transpose()?;
         let request = Request {
             role: caller.role.clone(),
@@ -638,5 +643,240 @@ fn run(
             message: information.message().to_owned(),
         })),
         Err(error) => Err(error),
+    }
+}
+
+/// A change in what a caller sees that no read of the deleted row's table
+/// concerns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Uncovered {
+    /// The caller whose view changed.
+    pub caller: String,
+    /// The deleted row's table.
+    pub deleted_from: String,
+    /// The deleted row as `to_jsonb` spells it.
+    pub deleted: String,
+    /// The table whose visible rows changed.
+    pub table: String,
+}
+
+/// What one caller sees in one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    /// The rows as `to_jsonb` spells them.
+    Rows(BTreeSet<String>),
+    /// The SQLSTATE the read raises.
+    Raised(String),
+}
+
+/// One caller's request, with the reads the `SELECT` policies of each
+/// declared table make for it.
+struct Watcher<'s> {
+    name: &'s str,
+    request: Request,
+    reads: Vec<Vec<Read<'s, ParserDB>>>,
+}
+
+/// Every change in what a caller of `case` sees in a declared table, when one
+/// row of a table rlsish's reads list is deleted, that no read of that table
+/// concerns for the caller.
+///
+/// Each row is deleted alone inside a transaction rolled back afterwards,
+/// with triggers and foreign keys off, so that only its own absence counts.
+/// Deleting a row is the reverse of inserting it into the database without
+/// it, so the deletions cover inserts as well. `connection` must reach the
+/// case's seeded database as a superuser.
+///
+/// # Errors
+///
+/// Returns a [`ParityError`] when the schema does not parse, rlsish cannot
+/// list a table's reads, or the database refuses a query the check needs.
+pub fn flips(
+    case: &Case,
+    deployment: &Deployment,
+    connection: &mut PgConnection,
+) -> Result<Vec<Uncovered>, ParityError> {
+    let schema = ParserDB::parse::<PostgreSqlDialect>(&case.schema)
+        .map_err(|error| ParityError::Schema(error.to_string()))?;
+    let declared: Vec<&<ParserDB as DatabaseLike>::Table> = case
+        .config
+        .tables
+        .iter()
+        .filter_map(|table| lookup(&schema, table))
+        .collect();
+    let watchers = watchers(case, &schema, &declared)?;
+    let mut read: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
+    for each in watchers
+        .iter()
+        .flat_map(|watcher| watcher.reads.iter().flatten())
+    {
+        if !read.iter().any(|table| ptr::eq(*table, each.table())) {
+            read.push(each.table());
+        }
+    }
+    connection.batch_execute("BEGIN")?;
+    let before = seen(connection, &watchers, &declared);
+    connection.batch_execute("ROLLBACK")?;
+    let before = before?;
+    let mut uncovered = Vec::new();
+    for table in read {
+        let relation = qualified(table);
+        let columns: Vec<String> = table
+            .columns(&schema)
+            .map_err(crate::Error::from)?
+            .map(|column| column.column_name().to_owned())
+            .collect();
+        // The schema names the table at runtime, so no `table!` exists for it.
+        let rows = diesel::sql_query(format!(
+            "SELECT CAST(ctid AS TEXT) AS ctid, to_jsonb(t) AS row FROM {relation} t"
+        ))
+        .load::<Located>(connection)?;
+        for row in rows {
+            connection.batch_execute("BEGIN; SET LOCAL session_replication_role = replica")?;
+            // The schema names the table at runtime, so no `table!` exists for it.
+            let after = diesel::sql_query(format!(
+                "DELETE FROM {relation} WHERE ctid = CAST($1 AS tid)"
+            ))
+            .bind::<Text, _>(&row.ctid)
+            .execute(connection)
+            .and_then(|_| seen(connection, &watchers, &declared));
+            connection.batch_execute("ROLLBACK")?;
+            let after = after?;
+            let deleted = row.row.to_string();
+            let image = image(connection, &relation, &columns, &row.row)?;
+            for (watcher, (before, after)) in watchers.iter().zip(before.iter().zip(&after)) {
+                for (position, (before, after)) in before.iter().zip(after).enumerate() {
+                    let unchanged = match (before, after) {
+                        (Seen::Rows(before), Seen::Rows(after))
+                            if ptr::eq(declared[position], table) =>
+                        {
+                            before.iter().filter(|seen| **seen != deleted).eq(after)
+                        }
+                        _ => before == after,
+                    };
+                    if unchanged {
+                        continue;
+                    }
+                    let mut covered = false;
+                    for each in &watcher.reads[position] {
+                        if ptr::eq(each.table(), table)
+                            && each.concerns(&schema, deployment, &watcher.request, &image)?
+                        {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if !covered {
+                        uncovered.push(Uncovered {
+                            caller: watcher.name.to_owned(),
+                            deleted_from: table.table_name().to_owned(),
+                            deleted: deleted.clone(),
+                            table: declared[position].table_name().to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(uncovered)
+}
+
+/// The callers of `case`, each with the reads the `SELECT` policies of every
+/// table of `declared` make for it.
+fn watchers<'s>(
+    case: &'s Case,
+    schema: &'s ParserDB,
+    declared: &[&'s <ParserDB as DatabaseLike>::Table],
+) -> Result<Vec<Watcher<'s>>, crate::Error> {
+    case.config
+        .callers
+        .iter()
+        .map(|caller| {
+            let reads = declared
+                .iter()
+                .map(|table| {
+                    reads(
+                        schema,
+                        table,
+                        Statement::Select { columns: &[] },
+                        &caller.role,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Watcher {
+                name: &caller.name,
+                request: Request {
+                    role: caller.role.clone(),
+                    settings: caller.settings.clone(),
+                },
+                reads,
+            })
+        })
+        .collect()
+}
+
+/// One row with its physical location.
+#[derive(QueryableByName)]
+struct Located {
+    #[diesel(sql_type = Text)]
+    ctid: String,
+    #[diesel(sql_type = Jsonb)]
+    row: Value,
+}
+
+/// What each watcher sees in each of `tables`, read inside the open
+/// transaction, each watcher's role and settings undone after its reads.
+fn seen(
+    connection: &mut PgConnection,
+    watchers: &[Watcher<'_>],
+    tables: &[&<ParserDB as DatabaseLike>::Table],
+) -> Result<Vec<Vec<Seen>>, DieselError> {
+    let mut seen = Vec::with_capacity(watchers.len());
+    for watcher in watchers {
+        connection.batch_execute("SAVEPOINT watcher")?;
+        connection.batch_execute(&format!(
+            "SET LOCAL ROLE {}",
+            identifier(&watcher.request.role)
+        ))?;
+        for (name, value) in &watcher.request.settings {
+            diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
+        }
+        let mut tables_seen = Vec::with_capacity(tables.len());
+        for table in tables {
+            connection.batch_execute("SAVEPOINT read")?;
+            // The schema names the table at runtime, so no `table!` exists for it.
+            let rows = diesel::sql_query(format!(
+                "SELECT to_jsonb(t) AS row FROM {} t",
+                qualified(table)
+            ))
+            .load::<JsonbRow>(connection);
+            tables_seen.push(match rows {
+                Ok(rows) => {
+                    connection.batch_execute("RELEASE SAVEPOINT read")?;
+                    Seen::Rows(rows.into_iter().map(|row| row.row.to_string()).collect())
+                }
+                Err(DieselError::DatabaseError(_, information)) => {
+                    connection.batch_execute("ROLLBACK TO SAVEPOINT read")?;
+                    Seen::Raised(
+                        information
+                            .sqlstate()
+                            .map_or_else(|| "XX000".to_owned(), |state| state.as_str().to_owned()),
+                    )
+                }
+                Err(error) => return Err(error),
+            });
+        }
+        connection.batch_execute("ROLLBACK TO SAVEPOINT watcher")?;
+        seen.push(tables_seen);
+    }
+    Ok(seen)
+}
+
+/// A table's name as a statement writes it, quoted and schema-qualified when
+/// the schema names one.
+fn qualified(table: &<ParserDB as DatabaseLike>::Table) -> String {
+    match table.table_schema() {
+        Some(schema) => format!("{}.{}", identifier(schema), identifier(table.table_name())),
+        None => identifier(table.table_name()),
     }
 }
