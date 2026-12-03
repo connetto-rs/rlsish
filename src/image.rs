@@ -2,8 +2,8 @@ use alloc::{collections::BTreeMap, string::String};
 
 use crate::Error;
 
-/// One version of a row, each column's value as PostgreSQL's text output spells
-/// it, `None` for `NULL`.
+/// One version of a row, each column named as PostgreSQL stores it and its
+/// value as PostgreSQL's text output spells it, `None` for `NULL`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Image {
     values: BTreeMap<String, Option<String>>,
@@ -18,15 +18,16 @@ impl Image {
 
     /// The row as a composite literal over `columns` in order, as
     /// `CAST($1 AS table)` reads it.
-    pub(crate) fn composite<'c>(
+    pub(crate) fn composite(
         &self,
-        columns: impl IntoIterator<Item = &'c str>,
+        columns: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<String, Error> {
         let mut literal = String::from("(");
         for (position, column) in columns.into_iter().enumerate() {
             if position > 0 {
                 literal.push(',');
             }
+            let column = column.as_ref();
             let value = self
                 .value(column)
                 .ok_or_else(|| Error::MissingColumn(column.into()))?;

@@ -224,7 +224,7 @@ fn lookup<'s>(
 ) -> Option<&'s <ParserDB as DatabaseLike>::Table> {
     schema
         .tables()
-        .find(|candidate| candidate.table_name() == table.name)
+        .find(|candidate| candidate.stored_table_name() == table.name)
 }
 
 /// Why rlsish refuses a declared name that is no table.
@@ -528,7 +528,7 @@ impl Run<'_, '_> {
         let columns: Vec<String> = table
             .columns(self.schema)
             .map_err(crate::Error::from)?
-            .map(|column| column.column_name().to_owned())
+            .map(|column| column.stored_column_name().into_owned())
             .collect();
         let reached = Reached::of(target);
         let statement = reached.statement(target.shape);
@@ -747,7 +747,7 @@ pub fn flips(
         let columns: Vec<String> = table
             .columns(&schema)
             .map_err(crate::Error::from)?
-            .map(|column| column.column_name().to_owned())
+            .map(|column| column.stored_column_name().into_owned())
             .collect();
         // The schema names the table at runtime, so no `table!` exists for it.
         let rows = diesel::sql_query(format!(
@@ -792,9 +792,9 @@ pub fn flips(
                     if !covered {
                         uncovered.push(Uncovered {
                             caller: watcher.name.to_owned(),
-                            deleted_from: table.table_name().to_owned(),
+                            deleted_from: table.stored_table_name().into_owned(),
                             deleted: deleted.clone(),
-                            table: declared[position].table_name().to_owned(),
+                            table: declared[position].stored_table_name().into_owned(),
                         });
                     }
                 }
@@ -896,11 +896,12 @@ fn seen(
     Ok(seen)
 }
 
-/// A table's name as a statement writes it, quoted and schema-qualified when
-/// the schema names one.
+/// A table's stored name as a statement writes it, quoted and
+/// schema-qualified when the schema names one.
 fn qualified(table: &<ParserDB as DatabaseLike>::Table) -> String {
-    match table.table_schema() {
-        Some(schema) => format!("{}.{}", identifier(schema), identifier(table.table_name())),
-        None => identifier(table.table_name()),
+    let name = identifier(&table.stored_table_name());
+    match table.stored_table_schema() {
+        Some(schema) => format!("{}.{name}", identifier(&schema)),
+        None => name,
     }
 }
