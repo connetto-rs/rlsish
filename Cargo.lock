@@ -582,6 +582,7 @@ name = "rlsish"
 version = "0.1.0"
 dependencies = [
  "diesel",
+ "serde",
  "serde_json",
  "sql-traits",
  "sqlparser",

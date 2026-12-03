@@ -6,6 +6,8 @@ extern crate alloc;
 mod error;
 mod image;
 mod judge;
+#[cfg(feature = "serde")]
+mod persisted;
 mod reads;
 mod request;
 mod residual;

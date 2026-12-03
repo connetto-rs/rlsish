@@ -36,6 +36,7 @@ use crate::{
 /// outlives the schema borrow that listed it and resolves the table in
 /// whichever schema it is asked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Read {
     schema: Option<String>,
     name: String,
@@ -194,6 +195,7 @@ pub(crate) fn split_settings<DB: DatabaseLike>(
 /// The request settings a statement's policies read, the answer to
 /// [`settings`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Settings {
     named: BTreeSet<String>,
     every: bool,
@@ -1174,15 +1176,18 @@ fn target(name: &ObjectName) -> Option<TargetName<'_>> {
 /// A membership filter on a table, which admits a row when some row of the
 /// member table holds the row's values in its paired columns and meets the
 /// member read's relevance.
-#[derive(Debug)]
-pub struct Term<'db, DB: DatabaseLike> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Term {
     member: Read,
     pairs: Vec<(String, String)>,
-    role: &'db DB::Role,
+    /// The acting role, as `SET ROLE` names it.
+    role: String,
+    #[cfg_attr(feature = "serde", serde(with = "crate::persisted::listed"))]
     conditions: Vec<Expr>,
 }
 
-impl<'db, DB: DatabaseLike> Term<'db, DB> {
+impl Term {
     /// The read of the member table, whose relevance holds every condition
     /// on the member row beside the pairs.
     #[must_use]
@@ -1203,18 +1208,22 @@ impl<'db, DB: DatabaseLike> Term<'db, DB> {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] when a condition reads a setting in a way
-    /// `deployment` does not admit, or the schema cannot answer.
-    pub fn comparisons(
+    /// Returns an [`Error`] when the role is not declared in `database`, a
+    /// condition reads a setting in a way `deployment` does not admit, or the
+    /// schema cannot answer.
+    pub fn comparisons<'db, DB: DatabaseLike>(
         &self,
         database: &'db DB,
         deployment: &'db Deployment,
     ) -> Result<Vec<SettingComparison<'db, DB>>, Error> {
+        let role = database
+            .role(&self.role)
+            .ok_or_else(|| Error::UndeclaredRole(self.role.clone()))?;
         let member = self.member.resolved(database)?;
         let mut compared = Vec::new();
         for condition in &self.conditions {
             if let Some(comparison) =
-                member.setting_comparison(database, deployment, self.role, condition)?
+                member.setting_comparison(database, deployment, role, condition)?
             {
                 compared.push(comparison);
             }
@@ -1240,7 +1249,8 @@ pub fn term<'db, DB: DatabaseLike>(
     table: &'db DB::Table,
     expression: &Expr,
     role: &str,
-) -> Result<Term<'db, DB>, Error> {
+) -> Result<Term, Error> {
+    let role_name = role;
     let role = database
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
@@ -1330,7 +1340,7 @@ pub fn term<'db, DB: DatabaseLike>(
     Ok(Term {
         member: Read::of(member, conjunction(&relevant)),
         pairs,
-        role,
+        role: role_name.to_owned(),
         conditions: relevant,
     })
 }

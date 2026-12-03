@@ -10,6 +10,7 @@ use crate::{
 /// One gate as a statement PostgreSQL runs as the acting role, with the
 /// request's settings set.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResidualGate {
     /// Whether the gate reads the row the statement writes, rather than the
     /// row before it.
@@ -24,6 +25,7 @@ pub struct ResidualGate {
 
 /// What PostgreSQL answers for a statement's policies.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Residual {
     /// No policy applies.
     Exempt,
