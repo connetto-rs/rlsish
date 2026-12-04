@@ -10,8 +10,8 @@ use core::{fmt::Write, ops::ControlFlow};
 use sql_traits::prelude::*;
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-        IsNullSyntax, UnaryOperator, Value, visit_expressions, visit_expressions_mut,
+        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax,
+        Value, visit_expressions, visit_expressions_mut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -313,6 +313,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
     /// # Errors
     ///
     /// Returns an [`Error`] where [`Judge::answer`] does.
+    #[cfg(any(test, feature = "parity"))]
     pub(crate) fn unsettled(
         &self,
         request: &Request,
@@ -443,7 +444,9 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
 
 /// The leaves of `expression` under `AND`, `OR` and `NOT`, each with whether
 /// an odd number of `NOT` holds it, the whole held so when `negated`.
+#[cfg(any(test, feature = "parity"))]
 fn leaves(expression: &Expr, negated: bool) -> Vec<(Expr, bool)> {
+    use sqlparser::ast::{BinaryOperator, UnaryOperator};
     match expression {
         Expr::Nested(inner) => leaves(inner, negated),
         Expr::UnaryOp {
