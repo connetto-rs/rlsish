@@ -1,10 +1,13 @@
-use alloc::{format, string::String, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use core::ops::ControlFlow;
 
-use sql_traits::prelude::*;
+use sql_traits::{prelude::*, utils::identifier_resolution::stored_identifier};
+use sqlparser::ast::{DataType, Expr, visit_expressions, visit_relations};
 
 use crate::{
     Answer, Error, Image, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, predicate, quote_identifier},
+    reads::target,
 };
 
 /// One gate as a statement PostgreSQL runs as the acting role, with the
@@ -134,6 +137,14 @@ pub(crate) fn rendered<DB: DatabaseLike>(
         None => name.clone(),
     };
     let mut residual = Vec::with_capacity(gates.len());
+    for term in gates
+        .iter()
+        .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+    {
+        if let Some(schema) = unusable_schema(database, term.expression().expression(), role)? {
+            return Err(Error::UnusableSchema(schema));
+        }
+    }
     for gate in &gates {
         residual.push(ResidualGate {
             resulting: gate.row() != RowVersion::Existing,
@@ -143,6 +154,81 @@ pub(crate) fn rendered<DB: DatabaseLike>(
     }
     residual.sort_by_key(|gate| gate.raises);
     Ok(Residual::Gates(residual))
+}
+
+/// The first schema outside `pg_catalog` holding an object `expression`
+/// names, a called function, a read relation or a type cast to, on which
+/// `role` holds no `USAGE`.
+fn unusable_schema<DB: DatabaseLike>(
+    database: &DB,
+    expression: &Expr,
+    role: &DB::Role,
+) -> Result<Option<String>, Error> {
+    let refused = |schema: Option<Cow<'_, str>>| {
+        let schema = schema.unwrap_or(Cow::Borrowed("public"));
+        let usable = schema.eq_ignore_ascii_case("pg_catalog")
+            || database
+                .schema(&schema)
+                .is_none_or(|found| found.has_usage(role, database));
+        (!usable).then(|| schema.into_owned())
+    };
+    let named = visit_expressions(expression, |expression| {
+        let refusal = match expression {
+            Expr::Function(call) => {
+                match database.functions_reached_by(call, IdentifierCase::AsWritten) {
+                    Err(error) => return ControlFlow::Break(Err(error.into())),
+                    Ok(mut reached) => reached.find_map(|function| {
+                        if function.origin(database) == CatalogOrigin::Builtin {
+                            return None;
+                        }
+                        let name = function.target_name();
+                        refused(
+                            name.schema()
+                                .map(|schema| stored_identifier(schema, name.schema_is_quoted())),
+                        )
+                    }),
+                }
+            }
+            Expr::Cast {
+                data_type: DataType::Custom(name, _),
+                ..
+            } => target(name).and_then(|name| {
+                name.schema().and_then(|schema| {
+                    refused(Some(stored_identifier(schema, name.schema_is_quoted())))
+                })
+            }),
+            _ => None,
+        };
+        refusal.map_or(ControlFlow::Continue(()), |schema| {
+            ControlFlow::Break(Ok(schema))
+        })
+    });
+    if let ControlFlow::Break(found) = named {
+        return found.map(Some);
+    }
+    let read = visit_relations(expression, |name| {
+        let Some(name) = target(name) else {
+            return ControlFlow::Continue(());
+        };
+        let schema = match database.resolve_target_relation(name, IdentifierCase::AsWritten) {
+            Err(error) => return ControlFlow::Break(Err(error.into())),
+            Ok(Some(Relation::Table(table) | Relation::ForeignTable(table))) => {
+                refused(table.stored_table_schema())
+            }
+            Ok(Some(Relation::View(view))) => refused(
+                view.view_schema()
+                    .map(|schema| stored_identifier(schema, view.view_schema_is_quoted())),
+            ),
+            Ok(_) => None,
+        };
+        schema.map_or(ControlFlow::Continue(()), |schema| {
+            ControlFlow::Break(Ok(schema))
+        })
+    });
+    match read {
+        ControlFlow::Break(found) => found.map(Some),
+        ControlFlow::Continue(()) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +277,55 @@ mod tests {
             ResidualGate::row(&database, docs, &row).expect("the row binds"),
             "(\"1\",\"app\")"
         );
+    }
+
+    #[test]
+    fn a_residual_naming_a_schema_the_role_cannot_use_is_refused() {
+        let schema = |grant: &str, policy: &str| {
+            ParserDB::parse::<PostgreSqlDialect>(&format!(
+                "CREATE ROLE app;
+                CREATE SCHEMA auth;
+                CREATE FUNCTION auth.uid() RETURNS TEXT LANGUAGE sql STABLE
+                    AS 'SELECT current_setting(''app.user_id'', true)';
+                CREATE TABLE auth.members (user_id TEXT);
+                CREATE TABLE profiles (id INT PRIMARY KEY, user_id TEXT);
+                GRANT SELECT ON profiles, auth.members TO app;
+                {grant}
+                ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY own ON profiles USING ({policy});"
+            ))
+            .expect("the schema parses")
+        };
+        for policy in [
+            "user_id = auth.uid()",
+            "EXISTS (SELECT 1 FROM auth.members m WHERE m.user_id = profiles.user_id)",
+        ] {
+            let answer = |database: &ParserDB| {
+                let profiles = database
+                    .tables()
+                    .find(|table| table.table_name() == "profiles")
+                    .expect("the table exists");
+                residual(
+                    database,
+                    profiles,
+                    Statement::Select { columns: &["id"] },
+                    "app",
+                )
+            };
+            assert!(
+                matches!(
+                    answer(&schema("", policy)),
+                    Err(Error::UnusableSchema(schema)) if schema == "auth"
+                ),
+                "{policy}"
+            );
+            assert!(
+                matches!(
+                    answer(&schema("GRANT USAGE ON SCHEMA auth TO app;", policy)),
+                    Ok(Residual::Gates(_))
+                ),
+                "{policy}"
+            );
+        }
     }
 }

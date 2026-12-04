@@ -1156,7 +1156,7 @@ fn conjunction(conjuncts: &[Expr]) -> Option<String> {
 
 /// The name a relation reference names, absent for a name built at run time
 /// or of more than two parts.
-fn target(name: &ObjectName) -> Option<TargetName<'_>> {
+pub(crate) fn target(name: &ObjectName) -> Option<TargetName<'_>> {
     match name.0.as_slice() {
         [table] => {
             let table = table.as_ident()?;
