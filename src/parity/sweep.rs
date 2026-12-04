@@ -19,8 +19,8 @@ use serde_json::{Map, Value};
 use sql_traits::{parity::identifier, prelude::*};
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
 
-use super::{JsonbRow, ParityError, Pass, image, qualified, sql, sqlstate};
-use crate::{Answer, Image, Request, Residual, ResidualGate, Statement};
+use super::{JsonbRow, ParityError, Pass, guarded, image, postgres_answer, qualified, sql};
+use crate::{Answer, Image, Judge, Request, Residual, ResidualGate, Statement};
 
 /// The role the sweep acts as beside the schema's own, granted `SELECT` on
 /// every table.
@@ -81,6 +81,9 @@ pub struct Sweep {
     pub settled: usize,
     /// How many answers rlsish left to PostgreSQL, per table.
     pub undecided: BTreeMap<String, usize>,
+    /// How many of those answers each part left unsettled, per table, a
+    /// part spelled as [`crate::Judge`] names why it leaves an answer open.
+    pub unsettled: BTreeMap<String, BTreeMap<String, usize>>,
     /// Each table rlsish could not judge, with its reason.
     pub unjudged: BTreeMap<String, String>,
     /// Each table that holds no row to read, its policies left untested,
@@ -156,20 +159,26 @@ fn parsed(schema: &str) -> Result<ParserDB, ParityError> {
 }
 
 /// Sweeps `schema`, which [`swept_schema`] returned and `connection`
-/// reaches loaded as a superuser.
+/// reaches loaded as a superuser, `session` opening a fresh connection to
+/// the same database as the same user.
 ///
 /// Rows are inserted into every table from its columns' types, its foreign
 /// keys and the schema's string literals. Every declared role reads every
 /// row of every table under every request the sweep draws, each request in
-/// its own transaction rolled back after. Each answer rlsish settles is
-/// compared with PostgreSQL, and so is the residual's answer wherever rlsish
-/// settles none.
+/// a session of its own, since a setting once set in a session stays
+/// defined there as empty text after its transaction rolls back. Each
+/// answer rlsish settles is compared with PostgreSQL, and so is the
+/// residual's answer wherever rlsish settles none.
 ///
 /// # Errors
 ///
 /// Returns a [`ParityError`] when rlsish cannot read the schema or
 /// PostgreSQL fails outside a statement under test.
-pub fn sweep(schema: &str, connection: &mut PgConnection) -> Result<Sweep, ParityError> {
+pub fn sweep(
+    schema: &str,
+    connection: &mut PgConnection,
+    mut session: impl FnMut() -> Result<PgConnection, ParityError>,
+) -> Result<Sweep, ParityError> {
     let database = parsed(schema)?;
     let tables: Vec<_> = database.tables().collect();
     let roles: Vec<String> = database
@@ -267,9 +276,9 @@ pub fn sweep(schema: &str, connection: &mut PgConnection) -> Result<Sweep, Parit
         found,
     };
     for role in &roles {
-        let residuals = swept.residuals(role);
+        let determined = swept.determined(role);
         for request in requests(role, &settings, &values) {
-            swept.ask(connection, &residuals, &request)?;
+            swept.ask(&mut session()?, &determined, &request)?;
         }
     }
     Ok(swept.found)
@@ -344,29 +353,44 @@ struct Swept<'s> {
     found: Sweep,
 }
 
-impl Swept<'_> {
-    /// The residual of a `SELECT` of every column of each table `role`
-    /// reads, the tables rlsish cannot judge noted instead.
-    fn residuals(&mut self, role: &str) -> BTreeMap<String, Residual> {
-        let mut residuals = BTreeMap::new();
+/// What rlsish determines once for one role reading one table.
+struct Determined<'s> {
+    judge: Judge<'s, ParserDB>,
+    /// The residual, absent where rlsish refuses it.
+    residual: Option<Residual>,
+}
+
+impl<'s> Swept<'s> {
+    /// The judge and residual of a `SELECT` of every column of each table
+    /// `role` reads, the tables and residuals rlsish cannot determine noted
+    /// instead.
+    fn determined(&mut self, role: &str) -> BTreeMap<String, Determined<'s>> {
+        let mut determined = BTreeMap::new();
         for table in self.tables {
             let relation = qualified(table);
             let read: Vec<&str> = self.columns[&relation].iter().map(String::as_str).collect();
-            match crate::residual(
-                self.database,
-                table,
-                Statement::Select { columns: &read },
-                role,
-            ) {
-                Ok(residual) => {
-                    residuals.insert(relation, residual);
-                }
+            let statement = Statement::Select { columns: &read };
+            let judge = match Judge::new(self.database, self.deployment, table, statement, role) {
+                Ok(judge) => judge,
                 Err(error) => {
                     self.found.unjudged.insert(relation, error.to_string());
+                    continue;
                 }
-            }
+            };
+            // A table whose residual rlsish refuses still has its settled
+            // answers compared.
+            let residual = match crate::residual(self.database, table, statement, role) {
+                Ok(residual) => Some(residual),
+                Err(error) => {
+                    self.found
+                        .unjudged
+                        .insert(relation.clone(), error.to_string());
+                    None
+                }
+            };
+            determined.insert(relation, Determined { judge, residual });
         }
-        residuals
+        determined
     }
 
     /// Compares every answer rlsish gives `request` with PostgreSQL's, in one
@@ -374,7 +398,7 @@ impl Swept<'_> {
     fn ask(
         &mut self,
         connection: &mut PgConnection,
-        residuals: &BTreeMap<String, Residual>,
+        determined: &BTreeMap<String, Determined<'s>>,
         request: &Request,
     ) -> Result<(), ParityError> {
         self.found.requests += 1;
@@ -383,30 +407,16 @@ impl Swept<'_> {
         for (name, value) in &request.settings {
             diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
         }
-        for table in self.tables {
-            let relation = qualified(table);
-            // A table whose residual rlsish refuses still has its settled
-            // answers compared.
-            let residual = residuals.get(&relation);
-            let read = &self.columns[&relation];
-            let named: Vec<&str> = read.iter().map(String::as_str).collect();
-            let statement = Statement::Select { columns: &named };
-            let seen = guarded(connection, |session| visible(session, &relation, read))?;
-            for held in &self.rows[&relation] {
+        for (relation, determined) in determined {
+            let read = &self.columns[relation];
+            let seen = guarded(connection, |session| visible(session, relation, read))?;
+            for held in &self.rows[relation] {
                 let postgres = match &seen {
                     Ok(seen) if seen.contains(&held.row) => Answer::Allowed,
                     Ok(_) => Answer::Filtered,
-                    Err(_) => alone(connection, &relation, &held.ctid)?,
+                    Err(_) => alone(connection, relation, &held.ctid)?,
                 };
-                let local = match crate::judge(
-                    self.database,
-                    self.deployment,
-                    table,
-                    statement,
-                    request,
-                    Some(&held.image),
-                    None,
-                ) {
+                let local = match determined.judge.answer(request, Some(&held.image), None) {
                     Ok(local) => local,
                     Err(error) => {
                         self.found
@@ -417,14 +427,22 @@ impl Swept<'_> {
                 };
                 self.found.compared += 1;
                 // The residual answers what rlsish leaves undecided, so only
-                // those answers run it.
-                let residual = match residual.filter(|_| local == Answer::Undecided) {
-                    Some(residual) => Some(gated(connection, residual, &held.literal)?),
+                // those answers run it. A `SELECT`'s gates read the existing
+                // row alone, which the sweep always supplies.
+                let residual = match determined
+                    .residual
+                    .as_ref()
+                    .filter(|_| local == Answer::Undecided)
+                {
+                    Some(residual) => {
+                        postgres_answer(connection, residual, [Some(held.literal.as_str()), None])?
+                            .map(|answered| answered.answer)
+                    }
                     None => None,
                 };
                 let found = &mut self.found;
                 let mut wrong = |rlsish: Answer, answerer| {
-                    if rlsish != postgres {
+                    if !rlsish.admits(&postgres) {
                         found.wrong.push(WrongAnswer {
                             table: relation.clone(),
                             request: request.clone(),
@@ -440,6 +458,13 @@ impl Swept<'_> {
                 }
                 if local == Answer::Undecided {
                     *found.undecided.entry(relation.clone()).or_default() += 1;
+                    let parts = determined
+                        .judge
+                        .unsettled(request, Some(&held.image), None)?;
+                    let census = found.unsettled.entry(relation.clone()).or_default();
+                    for part in parts {
+                        *census.entry(part).or_default() += 1;
+                    }
                 } else {
                     wrong(local, Answerer::Settled);
                     found.settled += 1;
@@ -487,26 +512,6 @@ fn requests(role: &str, names: &BTreeSet<String>, values: &[String]) -> Vec<Requ
         }
     }
     requests
-}
-
-/// Runs `query` behind a savepoint, rolled back to when PostgreSQL refuses
-/// it, which answers the refusal's SQLSTATE.
-fn guarded<T>(
-    session: &mut PgConnection,
-    query: impl FnOnce(&mut PgConnection) -> Result<T, DieselError>,
-) -> Result<Result<T, String>, DieselError> {
-    session.batch_execute("SAVEPOINT rlsish_sweep")?;
-    match query(session) {
-        Ok(answer) => {
-            session.batch_execute("RELEASE SAVEPOINT rlsish_sweep")?;
-            Ok(Ok(answer))
-        }
-        Err(DieselError::DatabaseError(_, information)) => {
-            session.batch_execute("ROLLBACK TO SAVEPOINT rlsish_sweep")?;
-            Ok(Err(sqlstate(information.as_ref())))
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Every row of `relation` the session sees, as `to_jsonb` spells its
@@ -579,34 +584,8 @@ fn alone(session: &mut PgConnection, relation: &str, ctid: &str) -> Result<Answe
     Ok(match answer {
         Ok(Pass { passes: true }) => Answer::Allowed,
         Ok(Pass { passes: false }) => Answer::Filtered,
-        Err(sqlstate) => Answer::Raised(sqlstate),
+        Err(raise) => Answer::Raised(raise.sqlstate),
     })
-}
-
-/// What `residual`'s statements answer in the session for the row bound as
-/// `literal`.
-fn gated(
-    session: &mut PgConnection,
-    residual: &Residual,
-    literal: &str,
-) -> Result<Answer, DieselError> {
-    let Residual::Gates(gates) = residual else {
-        return Ok(residual.answer(&[]));
-    };
-    let mut passes = Vec::with_capacity(gates.len());
-    for gate in gates {
-        // The gate is SQL rlsish renders from the schema at runtime.
-        let query = format!("SELECT ({}) AS passes", gate.sql);
-        match guarded(session, |session| {
-            diesel::sql_query(&query)
-                .bind::<Text, _>(literal)
-                .get_result::<Pass>(session)
-        })? {
-            Ok(pass) => passes.push(pass.passes),
-            Err(sqlstate) => return Ok(Answer::Raised(sqlstate)),
-        }
-    }
-    Ok(residual.answer(&passes))
 }
 
 /// One column as the seeding reads it from the catalog.

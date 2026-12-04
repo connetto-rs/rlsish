@@ -114,6 +114,9 @@ pub enum ParityError {
     /// The case's database refused a query the replay needs.
     #[error(transparent)]
     Database(#[from] DieselError),
+    /// The case's database refused a connection.
+    #[error(transparent)]
+    Connection(#[from] diesel::ConnectionError),
     /// A seeded or inserted row lacks a key column.
     #[error(transparent)]
     Key(#[from] MissingKeyColumn),
@@ -252,29 +255,25 @@ enum Outcome {
 
 impl Outcome {
     /// `answer` of a statement on `table`, a raise spelled as PostgreSQL
-    /// reports it.
-    fn local(answer: Answer, table: &str) -> Self {
+    /// reported it in `messages`, or as PostgreSQL reports it where
+    /// `messages` does not hold it.
+    fn of(answer: Answer, messages: &BTreeMap<String, String>, table: &str) -> Self {
         match answer {
-            Answer::Allowed | Answer::Undecided => Self::Allowed,
+            Answer::Allowed | Answer::Undecided | Answer::PlanDependent(_) => Self::Allowed,
             Answer::Filtered => Self::Filtered,
             Answer::Raised(sqlstate) => {
-                let message = match sqlstate.as_str() {
-                    INSUFFICIENT_PRIVILEGE => format!("permission denied for table {table}"),
-                    INFINITE_RECURSION => {
+                let message = match (messages.get(&sqlstate), sqlstate.as_str()) {
+                    (Some(message), _) => message.clone(),
+                    (None, INSUFFICIENT_PRIVILEGE) => {
+                        format!("permission denied for table {table}")
+                    }
+                    (None, INFINITE_RECURSION) => {
                         format!("infinite recursion detected in policy for relation \"{table}\"")
                     }
-                    other => other.to_owned(),
+                    (None, other) => other.to_owned(),
                 };
                 Self::Raised { sqlstate, message }
             }
-        }
-    }
-
-    fn judged(&self) -> Answer {
-        match self {
-            Self::Allowed => Answer::Allowed,
-            Self::Filtered => Answer::Filtered,
-            Self::Raised { sqlstate, .. } => Answer::Raised(sqlstate.clone()),
         }
     }
 
@@ -576,79 +575,67 @@ impl Run<'_, '_> {
                 .transpose()
         };
         let rows = [literal(existing.as_ref())?, literal(resulting.as_ref())?];
-        let Some(postgres) = run(self.connection, &residual, &request, &rows, name)? else {
+        let Some(Answered {
+            answer: postgres,
+            messages,
+        }) = run(self.connection, &residual, &request, &rows)?
+        else {
             return Ok(Verdict::Failed(format!(
                 "the table owner's `{}` produces no row",
                 probe.statement
             )));
         };
+        if let Answer::PlanDependent(answers) = &postgres {
+            return Ok(Verdict::Failed(format!(
+                "PostgreSQL's plan picks among {answers:?}"
+            )));
+        }
         let reads = target.shape.reads();
         if local == Answer::Undecided {
             return Ok(Verdict::Answered {
-                outcome: postgres,
+                outcome: Outcome::of(postgres, &messages, name),
                 reads,
             });
         }
         self.settled += 1;
-        if local != postgres.judged() {
+        if !postgres.admits(&local) {
             self.contradictions.push(Contradiction {
                 probe: probe.clone(),
                 local: local.clone(),
-                residual: postgres.judged(),
+                residual: postgres,
             });
         }
         Ok(Verdict::Answered {
-            outcome: Outcome::local(local, name),
+            outcome: Outcome::of(local, &messages, name),
             reads,
         })
     }
 }
 
 /// What PostgreSQL answers for `residual` when `request` acts, `rows` being
-/// the existing and the resulting row's literals, absent when a gate needs a
-/// row version not supplied.
+/// the existing and the resulting row's literals, with PostgreSQL's message
+/// for each SQLSTATE raised, absent when a gate needs a row version not
+/// supplied.
 fn run(
     connection: &mut PgConnection,
     residual: &Residual,
     request: &Request,
     rows: &[Option<String>; 2],
-    table: &str,
-) -> Result<Option<Outcome>, DieselError> {
-    let Residual::Gates(gates) = residual else {
-        return Ok(Some(Outcome::local(residual.answer(&[]), table)));
-    };
-    let mut bound = Vec::with_capacity(gates.len());
-    for gate in gates {
-        let Some(row) = &rows[usize::from(gate.resulting)] else {
-            return Ok(None);
-        };
-        bound.push((gate, row));
-    }
+) -> Result<Option<Answered>, DieselError> {
     connection.batch_execute("BEGIN")?;
-    let passes = (|| {
+    let answer = (|| {
         connection.batch_execute(&format!("SET LOCAL ROLE {}", identifier(&request.role)))?;
         for (name, value) in &request.settings {
             diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
         }
-        let mut passes = vec![];
-        for (gate, row) in &bound {
-            // The gate is SQL rlsish renders from the schema at runtime.
-            let pass = diesel::sql_query(format!("SELECT ({}) AS passes", gate.sql))
-                .bind::<Text, _>(*row)
-                .get_result::<Pass>(connection)?;
-            passes.push(pass.passes);
-        }
-        Ok::<_, DieselError>(passes)
+        postgres_answer(
+            connection,
+            residual,
+            [rows[0].as_deref(), rows[1].as_deref()],
+        )
     })();
     connection.batch_execute("ROLLBACK")?;
-    match passes {
-        Ok(passes) => Ok(Some(Outcome::local(residual.answer(&passes), table))),
-        Err(DieselError::DatabaseError(_, information)) => Ok(Some(Outcome::Raised {
-            sqlstate: sqlstate(information.as_ref()),
-            message: information.message().to_owned(),
-        })),
-        Err(error) => Err(error),
-    }
+    answer
 }
 
 /// A change in what a caller sees that no read of the deleted row's table
@@ -1006,8 +993,7 @@ pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison,
                 let mut alone = Vec::with_capacity(requests.len());
                 for request in &requests {
                     alone.push(
-                        run(connection, &residual, request, &rows, &declared.name)?
-                            .map(|outcome| outcome.judged()),
+                        run(connection, &residual, request, &rows)?.map(|answered| answered.answer),
                     );
                 }
                 for group in set.groups(&requests) {
@@ -1047,7 +1033,7 @@ pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison,
     Ok(comparison)
 }
 
-/// What one set statement per gate answers for `requests`, which share a
+/// What one set statement per clause answers for `requests`, which share a
 /// group, the row bound as `row`, or the SQLSTATE a statement raises.
 fn run_set(
     connection: &mut PgConnection,
@@ -1060,36 +1046,172 @@ fn run_set(
     };
     let bindings = set.bindings(requests);
     connection.batch_execute("BEGIN")?;
-    let passes = (|| {
+    let answered = (|| {
         connection.batch_execute(&format!("SET LOCAL ROLE {}", identifier(&first.role)))?;
         for (name, value) in set.shared(first) {
             diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
         }
+        let mut planned: Vec<Result<(), String>> = Vec::with_capacity(requests.len());
+        for (position, request) in requests.iter().enumerate() {
+            let earlier = requests[..position]
+                .iter()
+                .position(|earlier| earlier.settings == request.settings);
+            let answer = match (earlier, set.planning()) {
+                (Some(earlier), _) => planned[earlier].clone(),
+                (None, None) => Ok(()),
+                (None, Some(planning)) => planned_under(connection, planning, request)?,
+            };
+            planned.push(answer);
+        }
         let mut passes = Vec::with_capacity(set.gates().len());
         for gate in set.gates() {
-            // The gate is SQL rlsish renders from the schema at runtime.
-            let mut query = diesel::sql_query(gate.sql.as_str())
-                .into_boxed()
-                .bind::<Text, _>(row);
-            for array in &bindings {
-                query = query.bind::<Array<Nullable<Text>>, _>(array.clone());
+            let mut clauses = Vec::with_capacity(gate.clauses.len());
+            for clause in &gate.clauses {
+                // The clause is SQL rlsish renders from the schema at runtime.
+                let mut query = diesel::sql_query(clause.as_str())
+                    .into_boxed()
+                    .bind::<Text, _>(row);
+                for array in &bindings {
+                    query = query.bind::<Array<Nullable<Text>>, _>(array.clone());
+                }
+                clauses.push(
+                    query
+                        .load::<Pass>(connection)?
+                        .into_iter()
+                        .map(|pass| pass.passes)
+                        .collect(),
+                );
             }
-            passes.push(
-                query
-                    .load::<Pass>(connection)?
-                    .into_iter()
-                    .map(|pass| pass.passes)
-                    .collect(),
-            );
+            passes.push(clauses);
         }
-        Ok::<_, DieselError>(passes)
+        Ok::<_, DieselError>((planned, passes))
     })();
     connection.batch_execute("ROLLBACK")?;
-    match passes {
-        Ok(passes) => Ok(Ok(set.answers(&passes))),
+    match answered {
+        Ok((planned, passes)) => Ok(Ok(set.answers(&planned, &passes))),
         Err(DieselError::DatabaseError(_, information)) => Ok(Err(sqlstate(information.as_ref()))),
         Err(error) => Err(error),
     }
+}
+
+/// What `planning` answers with `request`'s settings set, behind a savepoint
+/// that drops them after.
+fn planned_under(
+    session: &mut PgConnection,
+    planning: &str,
+    request: &Request,
+) -> Result<Result<(), String>, DieselError> {
+    session.batch_execute("SAVEPOINT rlsish_planning")?;
+    let planned = (|| {
+        for (name, value) in &request.settings {
+            diesel::select(sql::set_config(name, value, true)).get_result::<String>(session)?;
+        }
+        session.batch_execute(planning)
+    })();
+    session.batch_execute("ROLLBACK TO SAVEPOINT rlsish_planning")?;
+    match planned {
+        Ok(()) => Ok(Ok(())),
+        Err(DieselError::DatabaseError(_, information)) => Ok(Err(sqlstate(information.as_ref()))),
+        Err(error) => Err(error),
+    }
+}
+
+/// What PostgreSQL answers for a residual, with its message for each
+/// SQLSTATE raised.
+struct Answered {
+    answer: Answer,
+    messages: BTreeMap<String, String>,
+}
+
+/// A refusal PostgreSQL reported.
+struct Raise {
+    sqlstate: String,
+    message: String,
+}
+
+/// Runs `query` behind a savepoint, rolled back to when PostgreSQL refuses
+/// it, which answers the refusal.
+fn guarded<T>(
+    session: &mut PgConnection,
+    query: impl FnOnce(&mut PgConnection) -> Result<T, DieselError>,
+) -> Result<Result<T, Raise>, DieselError> {
+    session.batch_execute("SAVEPOINT rlsish_guard")?;
+    match query(session) {
+        Ok(answer) => {
+            session.batch_execute("RELEASE SAVEPOINT rlsish_guard")?;
+            Ok(Ok(answer))
+        }
+        Err(DieselError::DatabaseError(_, information)) => {
+            session.batch_execute("ROLLBACK TO SAVEPOINT rlsish_guard")?;
+            Ok(Err(Raise {
+                sqlstate: sqlstate(information.as_ref()),
+                message: information.message().to_owned(),
+            }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What PostgreSQL answers for `residual` in `session`, which acts as the
+/// request, the existing and the resulting row's literals bound as `rows`,
+/// with PostgreSQL's message for each SQLSTATE raised, absent when a gate
+/// needs a row version not supplied.
+fn postgres_answer(
+    session: &mut PgConnection,
+    residual: &Residual,
+    rows: [Option<&str>; 2],
+) -> Result<Option<Answered>, DieselError> {
+    let mut messages = BTreeMap::new();
+    let mut noted = |raise: Raise| {
+        messages
+            .entry(raise.sqlstate.clone())
+            .or_insert(raise.message);
+        raise.sqlstate
+    };
+    let (planning, gates): (Option<&str>, &[ResidualGate]) = match residual {
+        Residual::Exempt | Residual::Raised(_) => {
+            return Ok(Some(Answered {
+                answer: residual.answer(Ok(()), &[]),
+                messages,
+            }));
+        }
+        Residual::Planned(planning) => (Some(planning), &[]),
+        Residual::Gates { planning, gates } => (planning.as_deref(), gates),
+    };
+    let mut bound = Vec::with_capacity(gates.len());
+    for gate in gates {
+        let Some(row) = rows[usize::from(gate.resulting)] else {
+            return Ok(None);
+        };
+        bound.push(row);
+    }
+    let planned = match planning {
+        None => Ok(()),
+        Some(planning) => {
+            guarded(session, |session| session.batch_execute(planning))?.map_err(&mut noted)
+        }
+    };
+    let mut clauses = Vec::with_capacity(gates.len());
+    if planned.is_ok() {
+        for (gate, row) in gates.iter().zip(bound) {
+            let mut answers = Vec::with_capacity(gate.clauses.len());
+            for clause in &gate.clauses {
+                // The clause is SQL rlsish renders from the schema at runtime.
+                let query = format!("SELECT ({clause}) AS passes");
+                let answer = guarded(session, |session| {
+                    diesel::sql_query(&query)
+                        .bind::<Text, _>(row)
+                        .get_result::<Pass>(session)
+                })?;
+                answers.push(answer.map(|pass| pass.passes).map_err(&mut noted));
+            }
+            clauses.push(answers);
+        }
+    }
+    Ok(Some(Answered {
+        answer: residual.answer(planned, &clauses),
+        messages,
+    }))
 }
 
 /// The SQLSTATE of a PostgreSQL error, `XX000` where it names none.

@@ -13,7 +13,7 @@ use std::{
 };
 
 use diesel::{connection::SimpleConnection, pg::PgConnection, prelude::*};
-use rlsish::parity::{Probe, flips, replay, sets, sweep, swept_schema};
+use rlsish::parity::{ParityError, Probe, flips, replay, sets, sweep, swept_schema};
 use sql_traits::parity::{Case, Engine, fixtures, identifier};
 
 diesel::table! {
@@ -31,6 +31,7 @@ static CLUSTER: Mutex<()> = Mutex::new(());
 struct Database {
     admin: PgConnection,
     connection: PgConnection,
+    address: String,
     name: String,
     roles: Vec<String>,
     _cluster: MutexGuard<'static, ()>,
@@ -52,21 +53,16 @@ impl Database {
             .batch_execute(&format!("CREATE DATABASE {}", identifier(&name)))
             .expect("creating the database");
         let (cluster, _) = url.rsplit_once('/').expect("the URL names a database");
-        let connection = PgConnection::establish(&format!("{cluster}/{name}"))
-            .expect("connecting to the database");
+        let address = format!("{cluster}/{name}");
+        let connection = session(&address).expect("connecting to the database");
         let mut database = Self {
             admin,
             connection,
+            address,
             name,
             roles: Vec::new(),
             _cluster: alone,
         };
-        database
-            .connection
-            .batch_execute(
-                "SET statement_timeout = '30s'; SET TIME ZONE 'UTC'; SET DateStyle = 'ISO, MDY'",
-            )
-            .expect("configuring the session");
         let loaded = database.connection.batch_execute(schema);
         database.roles = pg_roles::table
             .select(pg_roles::rolname)
@@ -86,6 +82,16 @@ impl Database {
     fn of(url: &str, case: &Case) -> Self {
         Self::create(url, &case.name, &case.schema, &case.seed)
     }
+}
+
+/// A connection to the database at `address`, configured as every session
+/// the tests read through.
+fn session(address: &str) -> Result<PgConnection, ParityError> {
+    let mut connection = PgConnection::establish(address)?;
+    connection.batch_execute(
+        "SET statement_timeout = '30s'; SET TIME ZONE 'UTC'; SET DateStyle = 'ISO, MDY'",
+    )?;
+    Ok(connection)
 }
 
 impl Drop for Database {
@@ -257,7 +263,8 @@ fn every_corpus_agrees_with_postgres() {
             }
         };
         let mut database = Database::create(&url, &label, &swept, &seed);
-        let found = sweep(&swept, &mut database.connection)
+        let address = database.address.clone();
+        let found = sweep(&swept, &mut database.connection, || session(&address))
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         let _ = writeln!(
             report,
@@ -271,6 +278,9 @@ fn every_corpus_agrees_with_postgres() {
         );
         for (table, count) in &found.undecided {
             let _ = writeln!(report, "  {table}: {count} undecided");
+            for (part, count) in found.unsettled.get(table).into_iter().flatten() {
+                let _ = writeln!(report, "    {count} {part}");
+            }
         }
         for (table, reason) in &found.unjudged {
             let _ = writeln!(report, "  {table}: unjudged, {reason}");
