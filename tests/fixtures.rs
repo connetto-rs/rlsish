@@ -1,18 +1,20 @@
 //! Every rls-parity fixture replayed by rlsish against PostgreSQL 18 and judged
-//! as rls-parity judges an engine.
+//! as rls-parity judges an engine, and every vendored corpus swept.
 #![expect(
     missing_docs,
     reason = "diesel's schema macros generate undocumented items"
 )]
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use diesel::{connection::SimpleConnection, pg::PgConnection, prelude::*};
-use rlsish::parity::{Probe, flips, replay, sets};
+use rlsish::parity::{Probe, flips, replay, sets, sweep, swept_schema};
 use sql_traits::parity::{Case, Engine, fixtures, identifier};
-use sqlparser::{
-    ast::Statement as SqlStatement, dialect::PostgreSqlDialect, parser::Parser as SqlParser,
-};
 
 diesel::table! {
     pg_roles (rolname) {
@@ -20,52 +22,44 @@ diesel::table! {
     }
 }
 
-/// A fresh database holding one case's roles, schema and seed, dropped with its roles.
+/// Held by the one database alive at a time, since roles are global to the
+/// cluster and every test creates its schema's roles there.
+static CLUSTER: Mutex<()> = Mutex::new(());
+
+/// A fresh database holding one schema and its seed, dropped with the roles
+/// loading them created.
 struct Database {
     admin: PgConnection,
     connection: PgConnection,
     name: String,
     roles: Vec<String>,
+    _cluster: MutexGuard<'static, ()>,
 }
 
 impl Database {
-    fn create(url: &str, case: &Case) -> Self {
+    fn create(url: &str, label: &str, schema: &str, seed: &str) -> Self {
+        let alone = CLUSTER.lock().unwrap_or_else(PoisonError::into_inner);
         let mut admin = PgConnection::establish(url).expect("connecting to the cluster");
-        let roles: Vec<String> = SqlParser::parse_sql(&PostgreSqlDialect {}, &case.schema)
-            .expect("the case schema parses")
-            .into_iter()
-            .filter_map(|statement| match statement {
-                SqlStatement::CreateRole(role) => Some(role.names),
-                _ => None,
-            })
-            .flatten()
-            .map(|name| name.to_string().trim_matches('"').to_owned())
-            .collect();
-        let occupied = pg_roles::table
-            .filter(pg_roles::rolname.eq_any(&roles))
-            .count()
-            .get_result::<i64>(&mut admin)
-            .expect("counting roles");
-        assert_eq!(
-            occupied, 0,
-            "{} needs roles the cluster already holds",
-            case.name
-        );
+        let held = pg_roles::table
+            .select(pg_roles::rolname)
+            .load::<String>(&mut admin)
+            .expect("listing roles");
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let name = format!("rlsish_{}_{nonce}", std::process::id());
         admin
             .batch_execute(&format!("CREATE DATABASE {}", identifier(&name)))
-            .expect("creating the case database");
+            .expect("creating the database");
         let (cluster, _) = url.rsplit_once('/').expect("the URL names a database");
-        let connection =
-            PgConnection::establish(&format!("{cluster}/{name}")).expect("connecting to the case");
+        let connection = PgConnection::establish(&format!("{cluster}/{name}"))
+            .expect("connecting to the database");
         let mut database = Self {
             admin,
             connection,
             name,
-            roles,
+            roles: Vec::new(),
+            _cluster: alone,
         };
         database
             .connection
@@ -73,15 +67,24 @@ impl Database {
                 "SET statement_timeout = '30s'; SET TIME ZONE 'UTC'; SET DateStyle = 'ISO, MDY'",
             )
             .expect("configuring the session");
+        let loaded = database.connection.batch_execute(schema);
+        database.roles = pg_roles::table
+            .select(pg_roles::rolname)
+            .filter(pg_roles::rolname.ne_all(&held))
+            .load(&mut database.admin)
+            .expect("listing the created roles");
+        loaded.unwrap_or_else(|error| panic!("{label}: applying the schema: {error}"));
+        if !seed.trim().is_empty() {
+            database
+                .connection
+                .batch_execute(seed)
+                .unwrap_or_else(|error| panic!("{label}: applying the seed: {error}"));
+        }
         database
-            .connection
-            .batch_execute(&case.schema)
-            .expect("applying the schema");
-        database
-            .connection
-            .batch_execute(&case.seed)
-            .expect("applying the seed");
-        database
+    }
+
+    fn of(url: &str, case: &Case) -> Self {
+        Self::create(url, &case.name, &case.schema, &case.seed)
     }
 }
 
@@ -116,7 +119,7 @@ fn every_fixture_agrees_with_postgres() {
             .config
             .deployment()
             .expect("the case declares its deployment");
-        let mut database = Database::create(&url, case);
+        let mut database = Database::of(&url, case);
         let replay = replay(
             case,
             &deployment,
@@ -195,7 +198,7 @@ fn flips_refuses_what_replay_refuses() {
         .config
         .deployment()
         .expect("the case declares its deployment");
-    let mut database = Database::create(&url, case);
+    let mut database = Database::of(&url, case);
     let whole = flips(case, &deployment, &mut database.connection).expect("checking the case");
     assert_eq!(whole.refusal, None);
 
@@ -216,4 +219,79 @@ fn flips_refuses_what_replay_refuses() {
     let skipped = flips(&stranger, &deployment, &mut database.connection)
         .expect("checking the case without the undeclared caller");
     assert_eq!(skipped, whole);
+}
+
+#[test]
+#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
+fn every_corpus_agrees_with_postgres() {
+    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
+    let corpora = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpora");
+    let chosen = std::env::var("RLSISH_CORPUS").unwrap_or_default();
+    let mut directories: Vec<_> = std::fs::read_dir(&corpora)
+        .expect("listing the corpora")
+        .map(|entry| entry.expect("a corpus entry").path())
+        .filter(|path| path.join("schema.sql").is_file())
+        .filter(|path| path.to_string_lossy().contains(chosen.as_str()))
+        .collect();
+    directories.sort();
+    assert!(
+        !directories.is_empty(),
+        "no corpus under {}",
+        corpora.display()
+    );
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for directory in directories {
+        let label = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a corpus name")
+            .to_owned();
+        let schema = std::fs::read_to_string(directory.join("schema.sql")).expect("the schema");
+        let seed = std::fs::read_to_string(directory.join("seed.sql")).unwrap_or_default();
+        let swept = match swept_schema(&schema) {
+            Ok(swept) => swept,
+            Err(error) => {
+                failures.push(format!("{label}: refused, {error}"));
+                continue;
+            }
+        };
+        let mut database = Database::create(&url, &label, &swept, &seed);
+        let found = sweep(&swept, &mut database.connection)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let _ = writeln!(
+            report,
+            "{label}: {} rows inserted, {} tables empty, {} requests, {} answers compared, {} settled, {} wrong",
+            found.inserted,
+            found.empty.len(),
+            found.requests,
+            found.compared,
+            found.settled,
+            found.wrong.len()
+        );
+        for (table, count) in &found.undecided {
+            let _ = writeln!(report, "  {table}: {count} undecided");
+        }
+        for (table, reason) in &found.unjudged {
+            let _ = writeln!(report, "  {table}: unjudged, {reason}");
+        }
+        for (table, reason) in &found.empty {
+            let _ = writeln!(report, "  {table}: empty, {reason}");
+        }
+        failures.extend(found.wrong.iter().map(|wrong| {
+            format!(
+                "{label}: {} as {} with {:?} reading {} row {}: PostgreSQL {:?}, rlsish {:?} ({:?})",
+                wrong.table,
+                wrong.request.role,
+                wrong.request.settings,
+                wrong.table,
+                wrong.row,
+                wrong.postgres,
+                wrong.rlsish,
+                wrong.answerer
+            )
+        }));
+    }
+    println!("{report}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

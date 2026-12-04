@@ -42,6 +42,10 @@ mod sql {
     }
 }
 
+mod sweep;
+
+pub use sweep::{Answerer, SWEEP_ROLE, Sweep, WrongAnswer, sweep, swept_schema};
+
 /// One row as `to_jsonb` spells it.
 #[derive(QueryableByName)]
 struct JsonbRow {
@@ -116,6 +120,12 @@ pub enum ParityError {
     /// rlsish could not render a residual.
     #[error(transparent)]
     Rlsish(#[from] crate::Error),
+    /// rlsish could not read the schema.
+    #[error("rlsish cannot read the schema: {0}")]
+    Unread(String),
+    /// The settings the schema reads make no deployment.
+    #[error(transparent)]
+    Deployment(#[from] sql_traits::errors::DeploymentError),
 }
 
 /// Answer `probes` of `case` under `deployment`, `connection` reaching the
