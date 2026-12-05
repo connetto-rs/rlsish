@@ -264,7 +264,7 @@ pub(crate) fn truth<DB: DatabaseLike>(
 
 /// The setting `expression` reads when it is `current_setting` of a name
 /// written in place.
-fn setting_read(expression: &Expr) -> Option<&str> {
+pub(crate) fn setting_read(expression: &Expr) -> Option<&str> {
     let Expr::Function(function) = expression else {
         return None;
     };

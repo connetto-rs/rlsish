@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod absent;
 mod error;
 mod image;
 mod judge;
@@ -17,6 +18,7 @@ mod set;
 #[cfg(feature = "parity")]
 pub mod parity;
 
+pub use absent::absent_caller;
 pub use error::Error;
 pub use image::Image;
 pub use judge::{Answer, Statement, judge};
