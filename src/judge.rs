@@ -84,13 +84,21 @@ impl Statement<'_> {
                 Ok::<_, Error>(all && privilege.on_column(column))
             })
         };
-        Ok(match self {
-            Self::Select { columns } => all(&held.select, columns)?,
-            Self::SelectLocking { columns } => {
-                all(&held.select, columns)? && held.update.on_any_column()
+        // Naming no column needs the privilege on some column, as PostgreSQL checks it.
+        let named = |privilege: &ColumnPrivilege<&DB::Column>, columns: &[&str]| {
+            if columns.is_empty() {
+                Ok(privilege.on_any_column())
+            } else {
+                all(privilege, columns)
             }
-            Self::Insert { columns } => all(&held.insert, columns)?,
-            Self::Update { reads, sets } => all(&held.select, reads)? && all(&held.update, sets)?,
+        };
+        Ok(match self {
+            Self::Select { columns } => named(&held.select, columns)?,
+            Self::SelectLocking { columns } => {
+                named(&held.select, columns)? && held.update.on_any_column()
+            }
+            Self::Insert { columns } => named(&held.insert, columns)?,
+            Self::Update { reads, sets } => all(&held.select, reads)? && named(&held.update, sets)?,
             Self::Delete { reads } => held.delete && all(&held.select, reads)?,
         })
     }
@@ -474,5 +482,50 @@ mod tests {
         };
         assert_eq!(answer("alice"), Answer::Allowed);
         assert_eq!(answer("bob"), Answer::Filtered);
+    }
+
+    #[test]
+    fn a_statement_naming_no_column_needs_the_privilege_on_some_column() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE columns_only;
+            CREATE ROLE ungranted;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+            GRANT SELECT (id), INSERT (id), UPDATE (id) ON docs TO columns_only;",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new("columns_only", ["columns_only", "ungranted"], vec![])
+            .expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let row: Image = [("id".into(), Some("1".into())), ("owner".into(), None)]
+            .into_iter()
+            .collect();
+        let answer = |role: &str, statement: Statement<'_>| {
+            let (existing, resulting) = match statement {
+                Statement::Insert { .. } => (None, Some(&row)),
+                _ => (Some(&row), None),
+            };
+            crate::judge(
+                &database,
+                &deployment,
+                docs,
+                statement,
+                &Request {
+                    role: role.into(),
+                    settings: BTreeMap::new(),
+                },
+                existing,
+                resulting,
+            )
+            .expect("the row is judged")
+        };
+        let denied = Answer::Raised(INSUFFICIENT_PRIVILEGE.into());
+        for statement in [
+            Statement::Select { columns: &[] },
+            Statement::SelectLocking { columns: &[] },
+            Statement::Insert { columns: &[] },
+        ] {
+            assert_eq!(answer("columns_only", statement), Answer::Allowed);
+            assert_eq!(answer("ungranted", statement), denied);
+        }
     }
 }
