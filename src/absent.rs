@@ -13,10 +13,11 @@ use crate::{
 /// for the request holding no caller, which sets each setting declaring an
 /// absent value to it.
 ///
-/// A gate's leaves under `AND`, `OR` and `NOT` that read such a setting
-/// are judged on their own, so a leaf raising on some rows only, as it would
-/// for any caller, passes. Reads inside subqueries and helper bodies are not
-/// seen.
+/// A statement `role` may not run passes, its privilege decided as
+/// [`judge`](crate::judge) decides it. A gate's leaves under `AND`, `OR` and
+/// `NOT` that read such a setting are judged on their own, so a leaf raising
+/// on some rows only, as it would for any caller, passes. Reads inside
+/// subqueries and helper bodies are not seen.
 ///
 /// # Errors
 ///
@@ -40,6 +41,9 @@ pub fn absent_caller<DB: DatabaseLike>(
     let declared = database
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+    if !statement.privileged(database, table, declared)? {
+        return Ok(());
+    }
     let RowSecurity::Gated(gates) =
         table.row_security(statement.row_statement(), declared, database)?
     else {
@@ -212,5 +216,28 @@ mod tests {
             .is_some()
         );
         assert_eq!(refusal(check, READ, Some(MARKER)), None);
+    }
+
+    #[test]
+    fn a_statement_the_role_may_not_run_passes() {
+        let writes = "CREATE POLICY change ON docs FOR UPDATE
+                USING (owner = current_setting('app.user_id', true)::uuid);
+            CREATE POLICY remove ON docs FOR DELETE
+                USING (owner = current_setting('app.user_id', true)::uuid);";
+        assert_eq!(
+            refusal(
+                writes,
+                Statement::Update {
+                    reads: &[],
+                    sets: &[]
+                },
+                Some(MARKER)
+            ),
+            None
+        );
+        assert_eq!(
+            refusal(writes, Statement::Delete { reads: &[] }, Some(MARKER)),
+            None
+        );
     }
 }
