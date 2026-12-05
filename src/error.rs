@@ -41,4 +41,12 @@ pub enum Error {
     /// cannot answer it for.
     #[error(transparent)]
     Comparison(#[from] HelperSetError),
+    /// A gate raises on every row for the request holding no caller.
+    #[error("`{clause}` raises for the caller holding no `{setting}`")]
+    AbsentCallerRaises {
+        /// The setting read at its declared absent value.
+        setting: String,
+        /// The leaf of the gate that raises.
+        clause: String,
+    },
 }
