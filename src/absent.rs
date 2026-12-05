@@ -1,12 +1,12 @@
-use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
+use alloc::{collections::BTreeMap, string::ToString};
 use core::ops::ControlFlow;
 
 use sql_traits::prelude::*;
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, visit_expressions};
+use sqlparser::ast::{Expr, visit_expressions};
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{parse, setting_read, truth},
+    judge::{leaves, parse, setting_read, truth},
 };
 
 /// Refuses `statement` on `table` for `role` where a gate raises on every row
@@ -56,7 +56,7 @@ pub fn absent_caller<DB: DatabaseLike>(
     let anywhere = Image::default();
     for gate in &gates {
         for term in gate.permissive().iter().chain(gate.restrictive()) {
-            for leaf in leaves(parse(&term.expression().expression().to_string())?) {
+            for (leaf, _) in leaves(&parse(&term.expression().expression().to_string())?, false) {
                 let Some(setting) = absent_read(&leaf, &request) else {
                     continue;
                 };
@@ -79,27 +79,6 @@ pub fn absent_caller<DB: DatabaseLike>(
         }
     }
     Ok(())
-}
-
-/// The leaves of `expression` under `AND`, `OR` and `NOT`.
-fn leaves(expression: Expr) -> Vec<Expr> {
-    match expression {
-        Expr::Nested(inner)
-        | Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr: inner,
-        } => leaves(*inner),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And | BinaryOperator::Or,
-            right,
-        } => {
-            let mut found = leaves(*left);
-            found.extend(leaves(*right));
-            found
-        }
-        leaf => alloc::vec![leaf],
-    }
 }
 
 /// The first setting `leaf` reads that `request` sets to its absent value.

@@ -444,8 +444,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
 
 /// The leaves of `expression` under `AND`, `OR` and `NOT`, each with whether
 /// an odd number of `NOT` holds it, the whole held so when `negated`.
-#[cfg(any(test, feature = "parity"))]
-fn leaves(expression: &Expr, negated: bool) -> Vec<(Expr, bool)> {
+pub(crate) fn leaves(expression: &Expr, negated: bool) -> Vec<(Expr, bool)> {
     use sqlparser::ast::{BinaryOperator, UnaryOperator};
     match expression {
         Expr::Nested(inner) => leaves(inner, negated),
