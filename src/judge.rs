@@ -1,5 +1,6 @@
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -9,8 +10,8 @@ use core::{fmt::Write, ops::ControlFlow};
 use sql_traits::prelude::*;
 use sqlparser::{
     ast::{
-        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
-        visit_expressions_mut,
+        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax,
+        Value, visit_expressions, visit_expressions_mut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -117,20 +118,31 @@ pub enum Answer {
     /// The row alone does not settle a policy, so PostgreSQL answers through
     /// [`residual`](crate::residual).
     Undecided,
+    /// PostgreSQL gives one of these answers, the order its plan evaluates
+    /// the policies' clauses in picking which. They are `Allowed` first,
+    /// then `Filtered`, then each `Raised` by SQLSTATE.
+    PlanDependent(Vec<Answer>),
 }
 
-/// What `statement` does to one row of `table` when `request` runs it.
+impl Answer {
+    /// Whether PostgreSQL may answer `answer` where rlsish answers `self`.
+    #[must_use]
+    pub fn admits(&self, answer: &Self) -> bool {
+        match self {
+            Self::PlanDependent(answers) => answers.contains(answer),
+            own => own == answer,
+        }
+    }
+}
+
+/// What `statement` on `table` does when `request` runs it, on one row.
 ///
-/// `existing` is the row before the statement, which reads, updates and
-/// deletes judge, and `resulting` the row it writes, which inserts and updates
-/// judge. Privileges and exemptions settle exactly. A policy settles when the
-/// row and the request alone fix its value, its subqueries and the helpers the
-/// evaluator does not see through leaving it [`Answer::Undecided`].
+/// Prepares a [`Judge`] and answers once, so a caller judging many rows or
+/// requests of one role prepares the [`Judge`] itself.
 ///
 /// # Errors
 ///
-/// Returns an [`Error`] when the schema cannot answer, the role is not
-/// declared, or a gate reads a row version not supplied.
+/// Returns an [`Error`] where [`Judge::new`] or [`Judge::answer`] does.
 pub fn judge<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
@@ -140,49 +152,372 @@ pub fn judge<DB: DatabaseLike>(
     existing: Option<&Image>,
     resulting: Option<&Image>,
 ) -> Result<Answer, Error> {
-    let role = database
-        .role(&request.role)
-        .ok_or_else(|| Error::UndeclaredRole(request.role.clone()))?;
-    if !statement.privileged(database, table, role)? {
-        return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into()));
+    Judge::new(database, deployment, table, statement, &request.role)?
+        .answer(request, existing, resulting)
+}
+
+/// What `statement` on one table does to a row when one role runs it, read
+/// from the schema once and answered for each row and request.
+pub struct Judge<'db, DB: DatabaseLike> {
+    database: &'db DB,
+    deployment: &'db Deployment,
+    table: &'db DB::Table,
+    role: String,
+    prepared: Prepared,
+}
+
+/// What the schema alone settles about a statement for one role.
+enum Prepared {
+    /// The same answer for every row and request.
+    Settled(Answer),
+    /// Gates to evaluate on each row.
+    Gated {
+        /// The values PostgreSQL's planner computes, absent where rlsish
+        /// cannot list them.
+        planned: Option<Vec<Expr>>,
+        /// Whether the role holds the privileges the statement needs.
+        privileged: bool,
+        gates: Vec<Gate>,
+    },
+}
+
+/// One gate, its policies composed and parsed.
+struct Gate {
+    failure: GateFailure,
+    row: RowVersion,
+    predicate: Expr,
+}
+
+impl<'db, DB: DatabaseLike> Judge<'db, DB> {
+    /// The judge of `statement` on `table` when `role` runs it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the schema cannot answer or the role is not
+    /// declared.
+    pub fn new(
+        database: &'db DB,
+        deployment: &'db Deployment,
+        table: &'db DB::Table,
+        statement: Statement<'_>,
+        role: &str,
+    ) -> Result<Self, Error> {
+        let declared = database
+            .role(role)
+            .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
+        let privileged = statement.privileged(database, table, declared)?;
+        let prepared = match table.row_security(statement.row_statement(), declared, database)? {
+            RowSecurity::Exempt(_) if privileged => Prepared::Settled(Answer::Allowed),
+            RowSecurity::Exempt(_) => {
+                Prepared::Settled(Answer::Raised(INSUFFICIENT_PRIVILEGE.into()))
+            }
+            RowSecurity::InfiniteRecursion { .. } => {
+                Prepared::Settled(Answer::Raised(INFINITE_RECURSION.into()))
+            }
+            RowSecurity::Gated(gates) => Prepared::Gated {
+                planned: planned(database, deployment, table, statement, role),
+                privileged,
+                gates: gates
+                    .iter()
+                    .map(|gate| {
+                        Ok(Gate {
+                            failure: gate.failure(),
+                            row: gate.row(),
+                            predicate: parse(&predicate(gate))?,
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?,
+            },
+        };
+        Ok(Self {
+            database,
+            deployment,
+            table,
+            role: role.into(),
+            prepared,
+        })
     }
-    let gates = match table.row_security(statement.row_statement(), role, database)? {
-        RowSecurity::Exempt(_) => return Ok(Answer::Allowed),
-        RowSecurity::InfiniteRecursion { .. } => {
-            return Ok(Answer::Raised(INFINITE_RECURSION.into()));
-        }
-        RowSecurity::Gated(gates) => gates,
-    };
-    for failure in [GateFailure::Filter, GateFailure::Raise] {
-        let mut truths = Vec::new();
-        for gate in gates.iter().filter(|gate| gate.failure() == failure) {
-            let image = match gate.row() {
-                RowVersion::Existing => existing.ok_or(Error::MissingImage("existing"))?,
-                RowVersion::Inserted | RowVersion::Updated => {
-                    resulting.ok_or(Error::MissingImage("resulting"))?
-                }
-            };
-            truths.push(truth(
-                database,
-                deployment,
-                table,
-                parse(&predicate(gate))?,
-                request,
-                image,
-            )?);
-        }
-        let calm = truths.iter().all(|truth| truth.raising == Raising::Never);
-        if calm && truths.iter().any(|truth| !truth.outcomes.truth) {
-            return Ok(match failure {
-                GateFailure::Filter => Answer::Filtered,
-                GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+
+    /// What the statement does to one row when `request` runs it.
+    ///
+    /// `existing` is the row before the statement, which reads, updates and
+    /// deletes judge, and `resulting` the row it writes, which inserts and
+    /// updates judge. PostgreSQL's steps settle in its order, recursive
+    /// policies before the values its planner computes and both before
+    /// privileges. A policy settles when the row and the request alone fix
+    /// its value, its subqueries and the helpers the evaluator does not see
+    /// through leaving it [`Answer::Undecided`], as does a value the planner
+    /// computes that may raise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the schema cannot answer, `request` acts as
+    /// another role than the judge was prepared for, or a gate reads a row
+    /// version not supplied.
+    pub fn answer(
+        &self,
+        request: &Request,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<Answer, Error> {
+        if request.role != self.role {
+            return Err(Error::UnpreparedRole {
+                prepared: self.role.clone(),
+                requested: request.role.clone(),
             });
         }
-        if !calm || truths.iter().any(|truth| truth.outcomes != Outcomes::TRUE) {
+        let (planned, privileged, gates) = match &self.prepared {
+            Prepared::Settled(answer) => return Ok(answer.clone()),
+            Prepared::Gated {
+                planned,
+                privileged,
+                gates,
+            } => (planned, *privileged, gates),
+        };
+        if self.planning_may_raise(planned.as_deref(), request) {
             return Ok(Answer::Undecided);
         }
+        if !privileged {
+            return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into()));
+        }
+        for failure in [GateFailure::Filter, GateFailure::Raise] {
+            let truths = self.truths(gates, failure, request, existing, resulting)?;
+            let calm = truths
+                .iter()
+                .all(|(_, truth)| truth.raising == Raising::Never);
+            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
+                return Ok(match failure {
+                    GateFailure::Filter => Answer::Filtered,
+                    GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+                });
+            }
+            if !calm
+                || truths
+                    .iter()
+                    .any(|(_, truth)| truth.outcomes != Outcomes::TRUE)
+            {
+                return Ok(Answer::Undecided);
+            }
+        }
+        Ok(Answer::Allowed)
     }
-    Ok(Answer::Allowed)
+
+    /// The parts of the statement that leave [`Judge::answer`] undecided for
+    /// `request` on these rows, each spelled after why. A value the planner
+    /// computes that may raise is `planned`, and otherwise each leaf under
+    /// `AND`, `OR` and `NOT` of the gates that leave the answer open is
+    /// `raising` where it raises on the row or may raise where its value
+    /// cannot change whether the gate passes, and `open` where it may both
+    /// pass and fail the gate. An answer that settles has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] where [`Judge::answer`] does.
+    #[cfg(any(test, feature = "parity"))]
+    pub(crate) fn unsettled(
+        &self,
+        request: &Request,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<Vec<String>, Error> {
+        let Prepared::Gated {
+            planned,
+            privileged,
+            gates,
+        } = &self.prepared
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(planned) = planned else {
+            return Ok(alloc::vec!["planned values unlisted".into()]);
+        };
+        let raising: Vec<String> = planned
+            .iter()
+            .filter(|value| may_raise(self.database, self.deployment, self.table, value, request))
+            .map(|value| format!("planned {value}"))
+            .collect();
+        if !raising.is_empty() || !privileged {
+            return Ok(raising);
+        }
+        for failure in [GateFailure::Filter, GateFailure::Raise] {
+            let truths = self.truths(gates, failure, request, existing, resulting)?;
+            let calm = truths
+                .iter()
+                .all(|(_, truth)| truth.raising == Raising::Never);
+            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
+                return Ok(Vec::new());
+            }
+            if calm
+                && truths
+                    .iter()
+                    .all(|(_, truth)| truth.outcomes == Outcomes::TRUE)
+            {
+                continue;
+            }
+            let mut unsettled = Vec::new();
+            for (gate, whole) in &truths {
+                if whole.raising == Raising::Never && whole.outcomes == Outcomes::TRUE {
+                    continue;
+                }
+                let image = Self::image(gate, existing, resulting)?;
+                for (leaf, negated) in leaves(&gate.predicate, false) {
+                    let part = truth(
+                        self.database,
+                        self.deployment,
+                        self.table,
+                        leaf.clone(),
+                        request,
+                        image,
+                    )?;
+                    let outcomes = part.outcomes;
+                    let (passes, fails) = if negated {
+                        (outcomes.falsity, outcomes.truth || outcomes.null)
+                    } else {
+                        (outcomes.truth, outcomes.falsity || outcomes.null)
+                    };
+                    if part.raising == Raising::Always
+                        || part.raising == Raising::Sometimes && !(passes && fails)
+                    {
+                        unsettled.push(format!("raising {leaf}"));
+                    } else if passes && fails {
+                        unsettled.push(format!("open {leaf}"));
+                    }
+                }
+            }
+            return Ok(unsettled);
+        }
+        Ok(Vec::new())
+    }
+
+    /// What each gate of `gates` that fails as `failure` can evaluate to on
+    /// the row version it reads.
+    fn truths<'g>(
+        &self,
+        gates: &'g [Gate],
+        failure: GateFailure,
+        request: &Request,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<Vec<(&'g Gate, ExpressionTruth)>, Error> {
+        gates
+            .iter()
+            .filter(|gate| gate.failure == failure)
+            .map(|gate| {
+                let truth = truth(
+                    self.database,
+                    self.deployment,
+                    self.table,
+                    gate.predicate.clone(),
+                    request,
+                    Self::image(gate, existing, resulting)?,
+                )?;
+                Ok((gate, truth))
+            })
+            .collect()
+    }
+
+    /// The row version `gate` reads.
+    fn image<'i>(
+        gate: &Gate,
+        existing: Option<&'i Image>,
+        resulting: Option<&'i Image>,
+    ) -> Result<&'i Image, Error> {
+        match gate.row {
+            RowVersion::Existing => existing.ok_or(Error::MissingImage("existing")),
+            RowVersion::Inserted | RowVersion::Updated => {
+                resulting.ok_or(Error::MissingImage("resulting"))
+            }
+        }
+    }
+
+    /// Whether a value of `planned`, which PostgreSQL's planner computes,
+    /// may raise under `request`, as it does where rlsish cannot list or
+    /// evaluate those values.
+    fn planning_may_raise(&self, planned: Option<&[Expr]>, request: &Request) -> bool {
+        planned.is_none_or(|values| {
+            values
+                .iter()
+                .any(|value| may_raise(self.database, self.deployment, self.table, value, request))
+        })
+    }
+}
+
+/// The leaves of `expression` under `AND`, `OR` and `NOT`, each with whether
+/// an odd number of `NOT` holds it, the whole held so when `negated`.
+pub(crate) fn leaves(expression: &Expr, negated: bool) -> Vec<(Expr, bool)> {
+    use sqlparser::ast::{BinaryOperator, UnaryOperator};
+    match expression {
+        Expr::Nested(inner) => leaves(inner, negated),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } => leaves(inner, !negated),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => {
+            let mut found = leaves(left, negated);
+            found.extend(leaves(right, negated));
+            found
+        }
+        leaf => alloc::vec![(leaf.clone(), negated)],
+    }
+}
+
+/// The values PostgreSQL's planner computes while it plans `statement` on
+/// `table` for `role` that the request decides, each once, absent where
+/// rlsish cannot list them or a value no request decides may raise.
+fn planned<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Option<Vec<Expr>> {
+    let mut values = crate::reads::planned(database, table, statement, role).ok()?;
+    values.sort_unstable();
+    values.dedup();
+    let (constant, requested): (Vec<Expr>, Vec<Expr>) = values.into_iter().partition(|value| {
+        visit_expressions(value, |value| match value {
+            Expr::Function(_) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_continue()
+    });
+    // A value calling no function reads nothing of the session, so any
+    // request of the role answers it alike.
+    let any = Request {
+        role: role.into(),
+        settings: BTreeMap::new(),
+    };
+    let calm = constant
+        .iter()
+        .all(|value| !may_raise(database, deployment, table, value, &any));
+    calm.then_some(requested)
+}
+
+/// Whether computing `value`, which names no column, may raise under
+/// `request`.
+fn may_raise<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    value: &Expr,
+    request: &Request,
+) -> bool {
+    let truth = truth(
+        database,
+        deployment,
+        table,
+        Expr::IsNull {
+            expr: Box::new(value.clone()),
+            syntax: IsNullSyntax::IsNull,
+        },
+        request,
+        &Image::default(),
+    );
+    !matches!(truth, Ok(truth) if truth.raising == Raising::Never)
 }
 
 /// A gate's policies composed as PostgreSQL applies them, the permissive ones
@@ -527,5 +862,221 @@ mod tests {
             assert_eq!(answer("columns_only", statement), Answer::Allowed);
             assert_eq!(answer("ungranted", statement), denied);
         }
+    }
+
+    /// The judge of reading `docs`, gated by `policy` for every role, as
+    /// `role`, handed to `answer` with the request with `app.x` set to
+    /// `value` or left unset and a row.
+    fn read_docs<T>(
+        grant: &str,
+        policy: &str,
+        role: &str,
+        value: Option<&str>,
+        answer: impl FnOnce(&Judge<'_, ParserDB>, &Request, &Image) -> T,
+    ) -> T {
+        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "CREATE ROLE app;
+            CREATE ROLE auditor;
+            CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
+            CREATE TABLE members (doc TEXT, member TEXT);
+            GRANT SELECT ON members TO app;
+            {grant}
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY gate ON docs USING ({policy});"
+        ))
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app", "auditor"],
+            vec![
+                SessionSetting::value("app.x", SettingValue::Scalar(DataType::Text))
+                    .expect("a scalar setting")
+                    .may_be_unset(),
+            ],
+        )
+        .expect("a deployment");
+        let docs = database
+            .tables()
+            .find(|table| table.table_name() == "docs")
+            .expect("the table exists");
+        let row: Image = [
+            ("id".into(), Some("a".into())),
+            ("owner".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let judge = Judge::new(
+            &database,
+            &deployment,
+            docs,
+            Statement::Select { columns: &["id"] },
+            role,
+        )
+        .expect("the judge");
+        let request = Request {
+            role: role.into(),
+            settings: value
+                .map(|value| BTreeMap::from([("app.x".into(), value.into())]))
+                .unwrap_or_default(),
+        };
+        answer(&judge, &request, &row)
+    }
+
+    /// `docs` gated by `policy` for every role, read by `role` with the
+    /// request's `app.x` set to `value` or left unset.
+    fn planned(grant: &str, policy: &str, role: &str, value: Option<&str>) -> Answer {
+        read_docs(grant, policy, role, value, |judge, request, row| {
+            judge
+                .answer(request, Some(row), None)
+                .expect("the row is judged")
+        })
+    }
+
+    #[test]
+    fn an_undecided_answer_names_the_parts_left_to_postgresql() {
+        let unsettled = |policy: &str, value: Option<&str>| {
+            read_docs(
+                "GRANT SELECT ON docs TO app;",
+                policy,
+                "app",
+                value,
+                |judge, request, row| {
+                    judge
+                        .unsettled(request, Some(row), None)
+                        .expect("the row is judged")
+                },
+            )
+        };
+        let shared = "owner = current_user OR (id = current_setting('app.x') \
+            AND EXISTS (SELECT 1 FROM members AS m WHERE m.doc = id))";
+        assert_eq!(
+            unsettled(shared, None),
+            ["planned current_setting('app.x')"]
+        );
+        assert_eq!(
+            unsettled(shared, Some("a")),
+            ["open EXISTS (SELECT 1 FROM members AS m WHERE m.doc = id)"]
+        );
+        assert_eq!(unsettled("owner = 'bob'", None), [] as [String; 0]);
+        assert_eq!(
+            unsettled(
+                "owner = 'alice' AND NOT CAST(current_setting('app.x') AS INT) = 1",
+                Some("z")
+            ),
+            ["raising CAST(current_setting('app.x') AS INT) = 1"]
+        );
+    }
+
+    #[test]
+    fn a_value_the_planner_computes_may_raise_before_a_false_clause() {
+        let policy = "owner = 'nobody' AND id = current_setting('app.x')";
+        let grant = "GRANT SELECT ON docs TO app;";
+        assert_eq!(planned(grant, policy, "app", None), Answer::Undecided);
+        assert_eq!(planned(grant, policy, "app", Some("a")), Answer::Filtered);
+    }
+
+    #[test]
+    fn a_value_the_planner_computes_may_raise_before_the_privilege_check() {
+        let policy = "id = current_setting('app.x')";
+        let grant = "GRANT SELECT ON docs TO app;";
+        assert_eq!(planned(grant, policy, "auditor", None), Answer::Undecided);
+        assert_eq!(
+            planned(grant, policy, "auditor", Some("a")),
+            Answer::Raised(INSUFFICIENT_PRIVILEGE.into())
+        );
+        assert_eq!(
+            planned(grant, "owner = current_user", "auditor", None),
+            Answer::Raised(INSUFFICIENT_PRIVILEGE.into())
+        );
+    }
+
+    #[test]
+    fn a_value_compared_with_no_column_is_left_to_execution() {
+        let policy = "owner = 'nobody' AND current_setting('app.x') = 'a'";
+        let grant = "GRANT SELECT ON docs TO app;";
+        assert_eq!(
+            planned(grant, policy, "auditor", None),
+            Answer::Raised(INSUFFICIENT_PRIVILEGE.into())
+        );
+    }
+
+    #[test]
+    fn recursive_policies_raise_before_the_privilege_check() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE TABLE ra (id INT);
+            CREATE TABLE rb (id INT);
+            GRANT SELECT ON rb TO app;
+            ALTER TABLE ra ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE rb ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY pa ON ra USING (EXISTS (SELECT 1 FROM rb WHERE rb.id = ra.id));
+            CREATE POLICY pb ON rb USING (EXISTS (SELECT 1 FROM ra WHERE ra.id = rb.id));",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new("app", ["app"], vec![]).expect("a deployment");
+        let ra = database
+            .tables()
+            .find(|table| table.table_name() == "ra")
+            .expect("the table exists");
+        let row: Image = [("id".into(), Some("1".into()))].into_iter().collect();
+        let answer = crate::judge(
+            &database,
+            &deployment,
+            ra,
+            Statement::Select { columns: &["id"] },
+            &Request {
+                role: "app".into(),
+                settings: BTreeMap::new(),
+            },
+            Some(&row),
+            None,
+        )
+        .expect("the row is judged");
+        assert_eq!(answer, Answer::Raised(INFINITE_RECURSION.into()));
+    }
+
+    #[test]
+    fn a_prepared_judge_answers_only_the_role_it_was_prepared_for() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE ROLE auditor;
+            CREATE TABLE docs (id INT, owner TEXT);
+            GRANT SELECT ON docs TO app, auditor;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs USING (owner = current_user);",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new("app", ["app", "auditor"], vec![]).expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let judge = crate::Judge::new(
+            &database,
+            &deployment,
+            docs,
+            Statement::Select {
+                columns: &["id", "owner"],
+            },
+            "app",
+        )
+        .expect("the judge is prepared");
+        let owned = |owner: &str| -> Image {
+            [
+                ("id".into(), Some("1".into())),
+                ("owner".into(), Some(owner.into())),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let acting = |role: &str| Request {
+            role: role.into(),
+            settings: BTreeMap::new(),
+        };
+        let answer =
+            |role: &str, owner: &str| judge.answer(&acting(role), Some(&owned(owner)), None);
+        assert_eq!(answer("app", "app").expect("judged"), Answer::Allowed);
+        assert_eq!(answer("app", "auditor").expect("judged"), Answer::Filtered);
+        assert!(matches!(
+            answer("auditor", "auditor"),
+            Err(Error::UnpreparedRole { .. })
+        ));
     }
 }

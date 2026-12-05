@@ -49,4 +49,19 @@ pub enum Error {
         /// The leaf of the gate that raises.
         clause: String,
     },
+    /// A residual statement names an object in a schema on which the acting
+    /// role holds no `USAGE`. PostgreSQL resolved the stored policy when it
+    /// was created and asks the reader for none, while the residual resolves
+    /// the name again as the reader and would raise `42501`.
+    #[error("the residual names schema `{0}`, on which the acting role holds no USAGE")]
+    UnusableSchema(String),
+    /// A [`Judge`](crate::Judge) is asked for a request acting as another
+    /// role than the one it was prepared for.
+    #[error("the judge is prepared for role `{prepared}`, not `{requested}`")]
+    UnpreparedRole {
+        /// The role the judge was prepared for.
+        prepared: String,
+        /// The role the request acts as.
+        requested: String,
+    },
 }
