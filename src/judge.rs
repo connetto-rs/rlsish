@@ -10,8 +10,8 @@ use core::{fmt::Write, ops::ControlFlow};
 use sql_traits::prelude::*;
 use sqlparser::{
     ast::{
-        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax,
-        Value, visit_expressions, visit_expressions_mut,
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax, Value,
+        visit_expressions, visit_expressions_mut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -554,19 +554,6 @@ pub(crate) fn truth<DB: DatabaseLike>(
         } else if login_role_read(expression) {
             *expression =
                 Expr::Value(Value::SingleQuotedString(deployment.login_role().into()).into());
-        } else if let Some(value) = setting_read(expression).and_then(|name| {
-            request
-                .settings
-                .iter()
-                .find(|(set, _)| set.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value)
-        }) {
-            *expression = Expr::Cast {
-                kind: CastKind::Cast,
-                expr: Box::new(Expr::Value(Value::SingleQuotedString(value.clone()).into())),
-                data_type: DataType::Text,
-                format: None,
-            };
         }
         ControlFlow::<()>::Continue(())
     });
@@ -587,6 +574,14 @@ pub(crate) fn truth<DB: DatabaseLike>(
         };
         if let Ok(pin) = parse(&pin) {
             pins.push(pin);
+        }
+    }
+    for (name, value) in &request.settings {
+        for read in [
+            format!("current_setting({}, true)", quote_literal(name)),
+            format!("current_setting({})", quote_literal(name)),
+        ] {
+            pins.push(parse(&format!("{read} = {}", quote_literal(value)))?);
         }
     }
     let mut assumptions: Vec<Assumption<'_, DB>> = pins
@@ -680,6 +675,7 @@ fn quote_literal(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeMap, vec};
+    use sqlparser::ast::DataType;
 
     use super::*;
 
@@ -1078,5 +1074,68 @@ mod tests {
             answer("auditor", "auditor"),
             Err(Error::UnpreparedRole { .. })
         ));
+    }
+
+    #[test]
+    fn a_setting_read_inside_a_helper_reads_the_request() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE ROLE helper_owner;
+            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, tenant UUID);
+            GRANT SELECT ON docs TO app;
+            CREATE FUNCTION caller() RETURNS TEXT LANGUAGE sql STABLE SECURITY DEFINER
+                SET search_path = pg_catalog
+                AS $$ SELECT current_setting('app.user_id', true) $$;
+            ALTER FUNCTION caller() OWNER TO helper_owner;
+            CREATE FUNCTION tenant() RETURNS UUID LANGUAGE sql STABLE
+                AS $$ SELECT NULLIF(current_setting('app.tenant', true), '')::uuid $$;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs USING (owner = caller() AND tenant = tenant());",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                    .expect("a caller setting")
+                    .may_be_unset(),
+                SessionSetting::value("app.tenant", SettingValue::Scalar(DataType::Uuid))
+                    .expect("a tenant setting")
+                    .may_be_unset(),
+            ],
+        )
+        .expect("a deployment");
+        let docs = database.tables().next().expect("the table exists");
+        let judge = Judge::new(
+            &database,
+            &deployment,
+            docs,
+            Statement::Select { columns: &["id"] },
+            "app",
+        )
+        .expect("the judge");
+        let tenant = "6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2c";
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("owner".into(), Some("alice".into())),
+            ("tenant".into(), Some(tenant.into())),
+        ]
+        .into_iter()
+        .collect();
+        let answer = |user: &str| {
+            let request = Request {
+                role: "app".into(),
+                settings: BTreeMap::from([
+                    ("app.user_id".into(), user.into()),
+                    ("app.tenant".into(), tenant.into()),
+                ]),
+            };
+            judge
+                .answer(&request, Some(&row), None)
+                .expect("the row is judged")
+        };
+        assert_eq!(answer("alice"), Answer::Allowed);
+        assert_eq!(answer("bob"), Answer::Filtered);
     }
 }
