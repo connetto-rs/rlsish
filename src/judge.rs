@@ -1090,7 +1090,7 @@ mod tests {
             CREATE FUNCTION tenant() RETURNS UUID LANGUAGE sql STABLE
                 AS $$ SELECT NULLIF(current_setting('app.tenant', true), '')::uuid $$;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-            CREATE POLICY own ON docs USING (owner = caller() AND tenant() IS NOT NULL);",
+            CREATE POLICY own ON docs USING (owner = caller() AND tenant = tenant());",
         )
         .expect("the schema parses");
         let deployment = Deployment::new(
