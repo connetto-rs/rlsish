@@ -18,6 +18,9 @@ mod set;
 #[cfg(feature = "parity")]
 pub mod parity;
 
+#[doc = include_str!("../FORMS.md")]
+pub mod forms {}
+
 pub use absent::absent_caller;
 pub use error::Error;
 pub use image::Image;
