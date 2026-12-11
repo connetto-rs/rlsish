@@ -196,9 +196,9 @@ pub fn sweep(
         let read: Vec<&str> = named.iter().map(String::as_str).collect();
         for role in &roles {
             if let Ok(reads) =
-                crate::settings(&database, table, Statement::Select { columns: &read }, role)
+                crate::reads(&database, table, Statement::Select { columns: &read }, role)
             {
-                settings.extend(reads.named().map(str::to_owned));
+                settings.extend(reads.settings().named().map(str::to_owned));
             }
         }
         columns.insert(qualified(table), named);

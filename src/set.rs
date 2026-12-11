@@ -187,7 +187,7 @@ fn value<'r>(request: &'r Request, name: &str) -> Option<&'r str> {
 /// # Errors
 ///
 /// Returns an [`Error`] where [`residual`](crate::residual) and
-/// [`settings`](crate::settings) do.
+/// [`reads`](crate::reads) do.
 pub fn set_residual<DB: DatabaseLike>(
     database: &DB,
     table: &DB::Table,

@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use rlsish::{Request, Rule, Statement, read_rule, reads, residual, set_residual, settings, term};
+use rlsish::{Request, Rule, Statement, read_rule, reads, residual, set_residual, term};
 use serde::{Serialize, de::DeserializeOwned};
 use sql_traits::{parity::fixtures, prelude::*};
 use sqlparser::{
@@ -93,9 +93,6 @@ fn every_determined_result_reloads_equal() {
                 }
                 if let Ok(reads) = reads(&database, table, statement, role) {
                     persists(&reads, &mut count);
-                }
-                if let Ok(settings) = settings(&database, table, statement, role) {
-                    persists(&settings, &mut count);
                 }
             }
         }
