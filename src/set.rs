@@ -23,18 +23,24 @@ pub enum SetResidual {
     Exempt,
     /// PostgreSQL refuses the statement with this SQLSTATE.
     Raised(String),
+    /// PostgreSQL refuses the statement for a role that lacks its privileges,
+    /// with the SQLSTATE this `EXPLAIN` of it raises for each watcher, as
+    /// [`Residual::Planned`] does.
+    Planned(String),
     /// These gates, asked once per group of watchers.
     Gates(SetGates),
 }
 
 /// The gates of a [`SetResidual`] and how its watchers group.
 ///
-/// Each gate's statement runs once per group as the role, in a transaction
+/// Each clause's statement runs once per group as the role, in a transaction
 /// or savepoint of its own with the [`SetGates::shared`] settings of the
 /// group set. It binds the row as `$1` and the [`SetGates::bindings`] arrays
 /// after it, each as `text[]`, and answers one boolean `passes` per watcher,
 /// in the order of the arrays. A group whose statement errors is answered
-/// watcher by watcher with [`residual`](crate::residual).
+/// watcher by watcher with [`residual`](crate::residual). The
+/// [`SetGates::planning`] statement runs once per distinct combination of
+/// the group's settings, each combination set on the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SetGates {
@@ -42,6 +48,7 @@ pub struct SetGates {
     shared: Option<Vec<String>>,
     /// The settings the statements read from the watcher list.
     columns: Vec<String>,
+    planning: Option<String>,
     gates: Vec<ResidualGate>,
 }
 
@@ -50,6 +57,13 @@ impl SetGates {
     #[must_use]
     pub fn gates(&self) -> &[ResidualGate] {
         &self.gates
+    }
+
+    /// `EXPLAIN` of the statement, which raises where PostgreSQL's planning
+    /// does, absent for a statement that scans no row.
+    #[must_use]
+    pub fn planning(&self) -> Option<&str> {
+        self.planning.as_deref()
     }
 
     /// `requests` split into the groups one statement answers together, each
@@ -121,23 +135,34 @@ impl SetGates {
         bindings
     }
 
-    /// Each watcher's answer, `passes` holding each gate's answers in the
-    /// order of [`SetGates::gates`], one per watcher.
+    /// Each watcher's answer, `planned` holding what the planning statement
+    /// answered under each watcher's settings, `Ok` where there is none, and
+    /// `passes` each clause's answers in the order of [`SetGates::gates`] and
+    /// their clauses, one per watcher.
     ///
     /// # Panics
     ///
-    /// Panics when `passes` answers fewer gates than the set holds, or a gate
-    /// answers fewer watchers than the first.
+    /// Panics when `passes` answers fewer gates or clauses than the set
+    /// holds, or a clause answers fewer watchers than `planned` holds.
     #[must_use]
-    pub fn answers(&self, passes: &[Vec<bool>]) -> Vec<Answer> {
-        assert_eq!(
-            self.gates.len(),
-            passes.len(),
-            "every gate needs its answers"
-        );
-        let watchers = passes.first().map_or(0, Vec::len);
-        (0..watchers)
-            .map(|watcher| gated(&self.gates, passes.iter().map(|gate| gate[watcher])))
+    pub fn answers(
+        &self,
+        planned: &[Result<(), String>],
+        passes: &[Vec<Vec<bool>>],
+    ) -> Vec<Answer> {
+        planned
+            .iter()
+            .enumerate()
+            .map(|(watcher, planned)| {
+                if let Err(sqlstate) = planned {
+                    return Answer::Raised(sqlstate.clone());
+                }
+                let clauses: Vec<Vec<Result<bool, String>>> = passes
+                    .iter()
+                    .map(|gate| gate.iter().map(|clause| Ok(clause[watcher])).collect())
+                    .collect();
+                gated(&self.gates, &clauses)
+            })
             .collect()
     }
 }
@@ -225,9 +250,11 @@ pub fn set_residual<DB: DatabaseLike>(
     Ok(match residual {
         Residual::Exempt => SetResidual::Exempt,
         Residual::Raised(sqlstate) => SetResidual::Raised(sqlstate),
-        Residual::Gates(gates) => SetResidual::Gates(SetGates {
+        Residual::Planned(planning) => SetResidual::Planned(planning),
+        Residual::Gates { planning, gates } => SetResidual::Gates(SetGates {
             shared: shared.map(|shared| shared.into_iter().collect()),
             columns,
+            planning,
             gates,
         }),
     })
@@ -307,8 +334,22 @@ mod tests {
             ]
         );
         assert_eq!(
-            gates.answers(&[vec![true, false]]),
+            gates.answers(
+                &[Ok(()), Ok(())],
+                &[vec![
+                    vec![true, false],
+                    vec![false, false],
+                    vec![false, false]
+                ]]
+            ),
             [Answer::Allowed, Answer::Filtered]
+        );
+        assert_eq!(
+            gates.answers(
+                &[Err("42704".into())],
+                &[vec![vec![true], vec![true], vec![true]]]
+            ),
+            [Answer::Raised("42704".into())]
         );
     }
 }

@@ -148,7 +148,7 @@ pub fn reads<'db, DB: DatabaseLike>(
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Reads, Error> {
-    let walk = walked(database, table, statement, role)?;
+    let walk = walked(database, table, statement, role, false)?;
     let mut distinct: Vec<Read> = Vec::with_capacity(walk.reads.len());
     for read in walk.reads {
         if !distinct.contains(&read) {
@@ -199,8 +199,22 @@ pub(crate) fn split_settings<DB: DatabaseLike>(
     statement: Statement<'_>,
     role: &str,
 ) -> Result<(BTreeSet<String>, Option<BTreeSet<String>>), Error> {
-    let walk = walked(database, table, statement, role)?;
+    let walk = walked(database, table, statement, role, false)?;
     Ok((walk.written, (!walk.every_setting).then_some(walk.settings)))
+}
+
+/// The values PostgreSQL's planner may compute while it plans the scan
+/// `statement` makes of `table` for `role`, each column-free side of a
+/// comparison with a column and each column-free argument of a call, in the
+/// gates that filter the scan, the helper and view bodies they reach and the
+/// policies of the tables they read, as [`reads`] walks them.
+pub(crate) fn planned<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    statement: Statement<'_>,
+    role: &str,
+) -> Result<Vec<Expr>, Error> {
+    Ok(walked(database, table, statement, role, true)?.planned)
 }
 
 /// The request settings a statement's policies read.
@@ -236,12 +250,14 @@ impl Settings {
     }
 }
 
-/// Walks the gates a statement on `table` passes for `role`.
+/// Walks the gates a statement on `table` passes for `role`, only those that
+/// filter its scan when `scanned`.
 fn walked<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
     statement: Statement<'_>,
     role: &str,
+    scanned: bool,
 ) -> Result<Walk<'db, DB>, Error> {
     let role = database
         .role(role)
@@ -259,6 +275,7 @@ fn walked<'db, DB: DatabaseLike>(
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
+        planned: Vec::new(),
         depth: 0,
     };
     let scope = Scope {
@@ -271,6 +288,7 @@ fn walked<'db, DB: DatabaseLike>(
     {
         for term in gates
             .iter()
+            .filter(|gate| !scanned || gate.failure() == GateFailure::Filter)
             .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
         {
             walk.expression(term.expression().expression(), scope)?;
@@ -379,6 +397,8 @@ struct Walk<'db, DB: DatabaseLike> {
     written: BTreeSet<String>,
     /// Whether some setting read or helper body leaves the setting unnamed.
     every_setting: bool,
+    /// The values PostgreSQL's planner may compute, as [`planned`] lists them.
+    planned: Vec<Expr>,
     /// How many bodies and read tables' policies the walk stands inside.
     depth: usize,
 }
@@ -941,6 +961,7 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
         self.walk.setting(expression);
+        self.walk.compared(expression);
         if let Expr::Function(call) = expression
             && !acting_role_read(expression)
             && let Err(error) = self.walk.call(call, self.scope)
@@ -976,6 +997,96 @@ impl<DB: DatabaseLike> Walk<'_, DB> {
             None => {}
         }
     }
+
+    /// Records the values `expression` hands the planner, as [`planned`]
+    /// lists them.
+    fn compared(&mut self, expression: &Expr) {
+        let mut pairs: Vec<(&Expr, &Expr)> = Vec::new();
+        match expression {
+            Expr::BinaryOp { left, op, right }
+                if !matches!(
+                    op,
+                    BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor
+                ) =>
+            {
+                pairs.push((left, right));
+            }
+            Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right)
+            | Expr::AnyOp { left, right, .. }
+            | Expr::AllOp { left, right, .. } => pairs.push((left, right)),
+            Expr::Like { expr, pattern, .. }
+            | Expr::ILike { expr, pattern, .. }
+            | Expr::SimilarTo { expr, pattern, .. } => pairs.push((expr, pattern)),
+            Expr::In {
+                expr,
+                target: InTarget::List(list),
+                ..
+            } => pairs.extend(list.iter().map(|item| (&**expr, item))),
+            Expr::Between {
+                expr, low, high, ..
+            } => pairs.extend([(&**expr, &**low), (&**expr, &**high)]),
+            Expr::Function(call) => {
+                if let FunctionArguments::List(list) = &call.args {
+                    for argument in &list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(argument),
+                            ..
+                        } = argument
+                            && computed(argument)
+                        {
+                            self.planned.push(argument.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (one, other) in pairs {
+            for (column, value) in [(one, other), (other, one)] {
+                if names_column(column) && computed(value) {
+                    self.planned.push(value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Whether `expression` names a column anywhere.
+fn names_column(expression: &Expr) -> bool {
+    visit_expressions(expression, |expression| {
+        if matches!(
+            expression,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Whether `expression` computes a value from the session alone, naming no
+/// column, parameter or subquery and being no bare literal.
+fn computed(expression: &Expr) -> bool {
+    !matches!(expression, Expr::Value(_))
+        && visit_expressions(expression, |expression| match expression {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::In {
+                target: InTarget::Subquery(_) | InTarget::Table { .. },
+                ..
+            } => ControlFlow::Break(()),
+            Expr::Value(value) if matches!(value.value, Value::Placeholder(_)) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_continue()
 }
 
 /// What a `current_setting` call reads.
@@ -1274,7 +1385,7 @@ fn conjunction(conjuncts: &[Expr]) -> Option<String> {
 
 /// The name a relation reference names, absent for a name built at run time
 /// or of more than two parts.
-fn target(name: &ObjectName) -> Option<TargetName<'_>> {
+pub(crate) fn target(name: &ObjectName) -> Option<TargetName<'_>> {
     match name.0.as_slice() {
         [table] => {
             let table = table.as_ident()?;
@@ -1381,6 +1492,7 @@ pub fn term<'db, DB: DatabaseLike>(
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
+        planned: Vec::new(),
         depth: 0,
     };
     let scope = Scope {
