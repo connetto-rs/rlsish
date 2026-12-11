@@ -73,6 +73,7 @@ impl Read {
     }
 
     /// Whether the read reads `table`.
+    #[cfg(feature = "parity")]
     pub(crate) fn reads<T: TableLike>(&self, table: &T) -> bool {
         table.stored_table_name() == self.name
             && table.stored_table_schema().as_deref() == self.schema()
@@ -127,14 +128,15 @@ impl Read {
 }
 
 /// Every read of a table the gates of `statement` on `table` make when
-/// `role` acts, one per place a table is read.
+/// `role` acts, and the request settings they read.
 ///
 /// The walk enters every subquery of the gates' policies, the body of every
 /// helper they call and the `SELECT` policies of every table read where they
 /// apply to the reader, who is `role` in a policy, the owner in a
 /// `SECURITY DEFINER` body and the owner of a view not marked
-/// `security_invoker`. A table a helper body reads where the walk cannot
-/// place the read is listed with no relevance.
+/// `security_invoker`. It expands each table's policies and each helper's
+/// body once per reader and definer owner. A table a helper body reads where
+/// the walk cannot place the read is listed with no relevance.
 ///
 /// # Errors
 ///
@@ -145,7 +147,7 @@ pub fn reads<'db, DB: DatabaseLike>(
     table: &'db DB::Table,
     statement: Statement<'_>,
     role: &str,
-) -> Result<Vec<Read>, Error> {
+) -> Result<Reads, Error> {
     let walk = walked(database, table, statement, role, false)?;
     let mut distinct: Vec<Read> = Vec::with_capacity(walk.reads.len());
     for read in walk.reads {
@@ -153,29 +155,38 @@ pub fn reads<'db, DB: DatabaseLike>(
             distinct.push(read);
         }
     }
-    Ok(distinct)
-}
-
-/// The request settings a statement's policies on `table` read when `role`
-/// runs it, through the helpers they call and the policies of every table
-/// they read, as [`reads`] walks them.
-///
-/// # Errors
-///
-/// Returns an [`Error`] where [`reads`] does.
-pub fn settings<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
-    statement: Statement<'_>,
-    role: &str,
-) -> Result<Settings, Error> {
-    let walk = walked(database, table, statement, role, false)?;
     let mut named = walk.settings;
     named.extend(walk.written);
-    Ok(Settings {
-        named,
-        every: walk.every_setting,
+    Ok(Reads {
+        reads: distinct,
+        settings: Settings {
+            named,
+            every: walk.every_setting,
+        },
     })
+}
+
+/// What a statement's policies read, the answer to [`reads`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Reads {
+    reads: Vec<Read>,
+    settings: Settings,
+}
+
+impl Reads {
+    /// Every read of a table, one per place a table is read.
+    #[must_use]
+    pub fn reads(&self) -> &[Read] {
+        &self.reads
+    }
+
+    /// The request settings the policies read, through the helpers they call
+    /// and the policies of every table they read.
+    #[must_use]
+    pub const fn settings(&self) -> &Settings {
+        &self.settings
+    }
 }
 
 /// The settings the gates of `statement` on `table` read in their own text,
@@ -206,8 +217,7 @@ pub(crate) fn planned<DB: DatabaseLike>(
     Ok(walked(database, table, statement, role, true)?.planned)
 }
 
-/// The request settings a statement's policies read, the answer to
-/// [`settings`].
+/// The request settings a statement's policies read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Settings {
@@ -255,8 +265,13 @@ fn walked<'db, DB: DatabaseLike>(
     let mut walk = Walk {
         database,
         reads: Vec::new(),
-        tables: vec![table],
-        functions: Vec::new(),
+        reached: Vec::new(),
+        entered: vec![Entered {
+            expansion: Expansion::Policies(table),
+            reader: ActingRole::Declared(role),
+            definer: None,
+            tables: None,
+        }],
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
@@ -307,14 +322,73 @@ impl<DB: DatabaseLike> Clone for Scope<'_, '_, DB> {
 
 impl<DB: DatabaseLike> Copy for Scope<'_, '_, DB> {}
 
+/// A table's `SELECT` policies or a helper's body, as the walk expands it.
+enum Expansion<'db, DB: DatabaseLike> {
+    Policies(&'db DB::Table),
+    Body(&'db DB::Function),
+}
+
+#[expect(
+    clippy::expl_impl_clone_on_copy,
+    reason = "a derive would bound `DB` by `Clone`"
+)]
+impl<DB: DatabaseLike> Clone for Expansion<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: DatabaseLike> Copy for Expansion<'_, DB> {}
+
+impl<DB: DatabaseLike> Expansion<'_, DB> {
+    /// Whether both expand the same table's policies or the same body.
+    fn is(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Policies(left), Self::Policies(right)) => ptr::eq(left, right),
+            (Self::Body(left), Self::Body(right)) => ptr::eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+/// An expansion the walk entered, with the reader and definer owner it
+/// entered it as.
+struct Entered<'db, DB: DatabaseLike> {
+    expansion: Expansion<'db, DB>,
+    reader: ActingRole<'db, DB::Role>,
+    definer: Option<&'db str>,
+    /// Every table read beneath the expansion, absent while the walk stands
+    /// inside it.
+    tables: Option<Vec<&'db DB::Table>>,
+}
+
+impl<'db, DB: DatabaseLike> Entered<'db, DB> {
+    /// Whether this is `expansion` entered as `reader` and `definer`.
+    fn is(
+        &self,
+        expansion: Expansion<'db, DB>,
+        reader: ActingRole<'db, DB::Role>,
+        definer: Option<&str>,
+    ) -> bool {
+        self.expansion.is(expansion)
+            && self.definer == definer
+            && match (self.reader, reader) {
+                (ActingRole::Declared(left), ActingRole::Declared(right)) => ptr::eq(left, right),
+                (ActingRole::Public, ActingRole::Public) => true,
+                _ => false,
+            }
+    }
+}
+
 /// The reads found so far and what the walk stands inside.
 struct Walk<'db, DB: DatabaseLike> {
     database: &'db DB,
     reads: Vec<Read>,
-    /// Tables whose policies the walk expands, which it does not enter again.
-    tables: Vec<&'db DB::Table>,
-    /// Helpers whose bodies the walk reads, which it does not enter again.
-    functions: Vec<&'db DB::Function>,
+    /// The table of every read, and of every read beneath an expansion the
+    /// walk met again, in the order the walk reached them.
+    reached: Vec<&'db DB::Table>,
+    /// Every expansion the walk entered, which it does not expand again.
+    entered: Vec<Entered<'db, DB>>,
     /// The settings read by a name written in place where PostgreSQL reads
     /// them on its own, in a body or a read table's policies, lowercased.
     settings: BTreeSet<String>,
@@ -410,7 +484,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                             relevant.push(conjunct);
                         }
                     }
-                    self.reads.push(Read::of(table, conjunction(&relevant)));
+                    self.read(table, conjunction(&relevant));
                     self.policies(table, scope)?;
                 }
                 Some(Relation::View(view)) => self.view(view, scope)?,
@@ -457,29 +531,74 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             .ok_or_else(|| Error::UnresolvedRelation(name.to_string()))
     }
 
+    /// Records a read of `table` under `relevance`.
+    fn read(&mut self, table: &'db DB::Table, relevance: Option<String>) {
+        self.reads.push(Read::of(table, relevance));
+        self.reached.push(table);
+    }
+
+    /// Enters `expansion` as `reader` and `definer`, answering its position
+    /// among the entered expansions, or absent when the walk entered it
+    /// before, which reaches again every table read beneath it.
+    fn enter(
+        &mut self,
+        expansion: Expansion<'db, DB>,
+        reader: ActingRole<'db, DB::Role>,
+        definer: Option<&'db str>,
+    ) -> Option<usize> {
+        if let Some(entered) = self
+            .entered
+            .iter()
+            .find(|entered| entered.is(expansion, reader, definer))
+        {
+            if let Some(tables) = &entered.tables {
+                self.reached.extend_from_slice(tables);
+            }
+            return None;
+        }
+        self.entered.push(Entered {
+            expansion,
+            reader,
+            definer,
+            tables: None,
+        });
+        Some(self.entered.len() - 1)
+    }
+
+    /// Leaves the expansion entered at `position`, which reached every table
+    /// from `first` on.
+    fn leave(&mut self, position: usize, first: usize) {
+        let mut tables = self.reached.split_off(first);
+        tables.sort_unstable_by_key(|table| ptr::from_ref::<DB::Table>(table).addr());
+        tables.dedup_by(|left, right| ptr::eq(*left, *right));
+        self.reached.extend_from_slice(&tables);
+        self.entered[position].tables = Some(tables);
+    }
+
     /// Walks the `SELECT` policies `table` applies to the scope's reader.
     fn policies(&mut self, table: &'db DB::Table, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
-        if self.tables.iter().any(|entered| ptr::eq(*entered, table)) {
-            return Ok(());
-        }
-        let RowSecurity::Gated(gates) =
-            table.row_security(RowStatement::Select, scope.reader, self.database)?
+        let first = self.reached.len();
+        let Some(position) = self.enter(Expansion::Policies(table), scope.reader, scope.definer)
         else {
             return Ok(());
         };
-        self.tables.push(table);
-        let inner = Scope {
-            path: None,
-            ..scope
-        };
-        self.depth += 1;
-        let walked = gates
-            .iter()
-            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
-            .try_for_each(|term| self.expression(term.expression().expression(), inner));
-        self.depth -= 1;
-        self.tables.pop();
-        walked
+        if let RowSecurity::Gated(gates) =
+            table.row_security(RowStatement::Select, scope.reader, self.database)?
+        {
+            let inner = Scope {
+                path: None,
+                ..scope
+            };
+            self.depth += 1;
+            let walked = gates
+                .iter()
+                .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+                .try_for_each(|term| self.expression(term.expression().expression(), inner));
+            self.depth -= 1;
+            walked?;
+        }
+        self.leave(position, first);
+        Ok(())
     }
 
     /// Walks a view's definition as the role that reads its tables.
@@ -527,12 +646,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         function: &'db DB::Function,
         scope: Scope<'_, 'db, DB>,
     ) -> Result<(), Error> {
-        if function.origin(self.database) == CatalogOrigin::Builtin
-            || self
-                .functions
-                .iter()
-                .any(|entered| ptr::eq(*entered, function))
-        {
+        if function.origin(self.database) == CatalogOrigin::Builtin {
             return Ok(());
         }
         let (reader, definer) = match function.security_mode() {
@@ -548,28 +662,32 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             }
             FunctionSecurity::Invoker => (scope.reader, scope.definer),
         };
+        let first = self.reached.len();
+        let Some(position) = self.enter(Expansion::Body(function), reader, definer) else {
+            return Ok(());
+        };
         let path = function.search_path(self.database)?;
         let body = Scope {
             reader,
             definer,
             path: path.as_deref(),
         };
-        self.functions.push(function);
-        let first = self.reads.len();
         self.depth += 1;
         let walked = self.body(function, body);
         self.depth -= 1;
-        if walked.is_ok() {
-            // A table the body reads where the walk placed no read is still read.
-            for table in function.referenced_tables(self.database)? {
-                if !self.reads[first..].iter().any(|read| read.reads(table)) {
-                    self.reads.push(Read::of(table, None));
-                    self.policies(table, body)?;
-                }
+        walked?;
+        // A table the body reads where the walk placed no read is still read.
+        for table in function.referenced_tables(self.database)? {
+            if !self.reached[first..]
+                .iter()
+                .any(|reached| ptr::eq(*reached, table))
+            {
+                self.read(table, None);
+                self.policies(table, body)?;
             }
         }
-        self.functions.pop();
-        walked
+        self.leave(position, first);
+        Ok(())
     }
 
     /// Walks the statements of a body, or the helpers it calls when its
@@ -1369,8 +1487,8 @@ pub fn term<'db, DB: DatabaseLike>(
     let walk = Walk {
         database,
         reads: Vec::new(),
-        tables: Vec::new(),
-        functions: Vec::new(),
+        reached: Vec::new(),
+        entered: Vec::new(),
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
@@ -1549,6 +1667,7 @@ impl Naming<'_> {
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeMap, vec};
+    use core::fmt::Write as _;
 
     use sqlparser::ast::DataType;
 
@@ -1624,8 +1743,12 @@ mod tests {
         .collect()
     }
 
-    fn read_of<'r>(reads: &'r [Read], name: &str) -> Vec<&'r Read> {
-        reads.iter().filter(|read| read.name() == name).collect()
+    fn read_of<'r>(reads: &'r Reads, name: &str) -> Vec<&'r Read> {
+        reads
+            .reads()
+            .iter()
+            .filter(|read| read.name() == name)
+            .collect()
     }
 
     fn filter(sql: &str) -> Expr {
@@ -1770,7 +1893,7 @@ mod tests {
         )
         .expect("the schema parses");
         let listed = reads(&database, table(&database, "Docs"), SELECT, "app").expect("reads");
-        let [members] = &listed[..] else {
+        let [members] = listed.reads() else {
             panic!("one read in {listed:?}");
         };
         assert_eq!((members.schema(), members.name()), (Some("crm"), "members"));
@@ -2105,9 +2228,10 @@ mod tests {
         )
         .expect("the schema parses");
         let read = |name: &str| {
-            settings(&database, table(&database, name), SELECT, "app").expect("the settings")
+            reads(&database, table(&database, name), SELECT, "app").expect("the reads")
         };
         let items = read("items");
+        let items = items.settings();
         assert_eq!(
             items.named().collect::<Vec<_>>(),
             ["app.subjects", "app.tenant", "app.user_id"]
@@ -2117,12 +2241,104 @@ mod tests {
         assert!(!items.reads("app.other"));
         for opaque in ["notes", "logs"] {
             let opaque = read(opaque);
+            let opaque = opaque.settings();
             assert!(opaque.every());
             assert!(opaque.reads("app.other"));
         }
         let open = read("open_rows");
+        let open = open.settings();
         assert_eq!(open.named().count(), 0);
         assert!(!open.every());
         assert!(!open.reads("app.user_id"));
+    }
+
+    #[test]
+    fn a_walk_reaching_every_level_through_two_branches_lists_each_read_once() {
+        const DEPTH: usize = 40;
+        let mut levels = String::new();
+        for level in 1..=DEPTH {
+            let below = level - 1;
+            write!(
+                levels,
+                "CREATE TABLE t{level} (id INT PRIMARY KEY);
+                     GRANT SELECT ON t{level} TO app;
+                     ALTER TABLE t{level} ENABLE ROW LEVEL SECURITY;
+                     CREATE FUNCTION a{level}() RETURNS SETOF INT LANGUAGE sql STABLE
+                         AS $$ SELECT id FROM t{below} $$;
+                     CREATE FUNCTION b{level}() RETURNS SETOF INT LANGUAGE sql STABLE
+                         AS $$ SELECT id + 1 FROM t{below} $$;
+                     CREATE POLICY below ON t{level} USING (id IN (SELECT * FROM a{level}())
+                         OR id IN (SELECT * FROM b{level}()));
+                     CREATE FUNCTION f{level}() RETURNS SETOF INT LANGUAGE sql STABLE
+                         AS $$ SELECT * FROM f{below}() UNION SELECT * FROM f{below}() $$;"
+            )
+            .expect("a string takes any text");
+        }
+        let schema = format!(
+            "CREATE ROLE app;
+             CREATE TABLE t0 (id INT PRIMARY KEY);
+             GRANT SELECT ON t0 TO app;
+             CREATE FUNCTION f0() RETURNS SETOF INT LANGUAGE sql STABLE AS $$ SELECT id FROM t0 $$;
+             {levels}
+             CREATE TABLE top (id INT PRIMARY KEY);
+             GRANT SELECT ON top TO app;
+             ALTER TABLE top ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY helpers ON top USING (id IN (SELECT * FROM f{DEPTH}()));"
+        );
+        let database = ParserDB::parse::<PostgreSqlDialect>(&schema).expect("the schema parses");
+        let chained = reads(
+            &database,
+            table(&database, &format!("t{DEPTH}")),
+            SELECT,
+            "app",
+        )
+        .expect("reads");
+        let names: Vec<&str> = chained.reads().iter().map(Read::name).collect();
+        let below: Vec<String> = (0..DEPTH).rev().map(|level| format!("t{level}")).collect();
+        assert_eq!(names, below);
+        let called = reads(&database, table(&database, "top"), SELECT, "app").expect("reads");
+        let names: Vec<&str> = called.reads().iter().map(Read::name).collect();
+        assert_eq!(names, ["t0"]);
+    }
+
+    #[test]
+    fn a_definer_helper_reading_its_callers_table_reads_it_under_its_owners_policies() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE ROLE keeper;
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             CREATE TABLE members (team TEXT, user_id TEXT);
+             GRANT SELECT ON docs, members TO app, keeper;
+             CREATE FUNCTION shared_docs() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+                 AS $$ SELECT id FROM docs $$;
+             ALTER FUNCTION shared_docs() OWNER TO keeper;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY shared ON docs TO app USING (id IN (SELECT * FROM shared_docs()));
+             CREATE POLICY team ON docs TO keeper USING (EXISTS (SELECT 1 FROM members m
+                 WHERE m.team = docs.team AND m.user_id = current_setting('app.user_id', true)));",
+        )
+        .expect("the schema parses");
+        let docs = table(&database, "docs");
+        let walked = reads(&database, docs, SELECT, "app").expect("reads");
+        let [members] = read_of(&walked, "members")[..] else {
+            panic!("one read of members in {walked:?}");
+        };
+        let row: Image = [
+            ("team".into(), Some("red".into())),
+            ("user_id".into(), Some("alice".into())),
+        ]
+        .into_iter()
+        .collect();
+        let concerns = |user| {
+            members
+                .concerns(&database, &deployment(), &caller(user), &row)
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice"));
+        assert!(!concerns("bob"));
+        assert_eq!(
+            walked.settings().named().collect::<Vec<_>>(),
+            ["app.user_id"]
+        );
     }
 }

@@ -28,7 +28,7 @@ use sql_traits::{
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{
-    Answer, Image, Read, Request, Residual, ResidualGate, SetGates, SetResidual, Statement,
+    Answer, Image, Reads, Request, Residual, ResidualGate, SetGates, SetResidual, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE},
     reads,
 };
@@ -676,7 +676,7 @@ enum Seen {
 struct Watcher<'s> {
     name: &'s str,
     request: Request,
-    reads: Vec<Vec<Read>>,
+    reads: Vec<Reads>,
 }
 
 /// Every change in what a caller of `case` sees in a declared table, when one
@@ -726,7 +726,7 @@ pub fn flips(
     let mut read: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
     for each in watchers
         .iter()
-        .flat_map(|watcher| watcher.reads.iter().flatten())
+        .flat_map(|watcher| watcher.reads.iter().flat_map(Reads::reads))
     {
         if !read.iter().any(|table| each.reads(*table)) {
             read.push(each.resolved(&schema)?);
@@ -776,7 +776,7 @@ pub fn flips(
                         continue;
                     }
                     let mut covered = false;
-                    for each in &watcher.reads[position] {
+                    for each in watcher.reads[position].reads() {
                         if each.reads(table)
                             && each.concerns(&schema, deployment, &watcher.request, &image)?
                         {
