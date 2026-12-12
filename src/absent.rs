@@ -6,7 +6,8 @@ use sqlparser::ast::{Expr, visit_expressions};
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{leaves, parse, setting_read, truth},
+    judge::{leaves, parse, truth},
+    reads::{SettingRead, setting_read},
 };
 
 /// Refuses `statement` on `table` for `role` where a gate raises on every row
@@ -85,12 +86,12 @@ pub fn absent_caller<DB: DatabaseLike>(
 fn absent_read(leaf: &Expr, request: &Request) -> Option<alloc::string::String> {
     let mut found = None;
     let _ = visit_expressions(leaf, |expression| {
-        if let Some(name) = setting_read(expression).and_then(|name| {
-            request
+        if let Some(SettingRead::Named(name)) = setting_read(expression)
+            && let Some(name) = request
                 .settings
                 .keys()
                 .find(|set| set.eq_ignore_ascii_case(name))
-        }) {
+        {
             found = Some(name.clone());
             return ControlFlow::Break(());
         }
@@ -151,6 +152,20 @@ mod tests {
             Some((
                 "app.user_id".into(),
                 "owner = NULLIF(current_setting('app.user_id', true), '')::UUID".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_deparsed_read_of_the_absent_caller_is_refused() {
+        let deparsed = "CREATE POLICY own ON docs
+            USING ((owner = (NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid));";
+        assert_eq!(
+            refusal(deparsed, READ, Some(MARKER)),
+            Some((
+                "app.user_id".into(),
+                "owner = (NULLIF(current_setting('app.user_id'::TEXT, true), ''::TEXT))::UUID"
+                    .into()
             ))
         );
     }
