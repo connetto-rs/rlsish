@@ -214,7 +214,7 @@ fn literal(clause: &Expr) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, vec};
+    use alloc::{collections::BTreeMap, format, vec};
 
     use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
 
@@ -392,15 +392,25 @@ mod tests {
 
     #[test]
     fn a_stated_capability_list_settles_the_cap() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        for cap in [
+            "'docs:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))",
+            "('docs:read'::text = ANY (string_to_array(current_setting('app.bot_list'::text, true), ','::text)))",
+        ] {
+            a_stated_capability_list_settles(cap);
+        }
+    }
+
+    /// Asserts a request's capability list settles the restrictive `cap` on
+    /// an owner policy.
+    fn a_stated_capability_list_settles(cap: &str) {
+        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
             "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
             GRANT SELECT ON docs TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
-            CREATE POLICY cap ON docs AS RESTRICTIVE
-                USING ('docs:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));",
-        )
+            CREATE POLICY cap ON docs AS RESTRICTIVE USING ({cap});"
+        ))
         .expect("the schema parses");
         let deployment = Deployment::new(
             "app",
@@ -449,7 +459,7 @@ mod tests {
                 rule.settled(&database, &deployment, docs, &request(list))
                     .expect("the rule settles"),
                 condition(expected),
-                "{list:?}"
+                "{cap} {list:?}"
             );
             let answer = crate::judge(
                 &database,
@@ -466,7 +476,7 @@ mod tests {
             } else {
                 crate::Answer::Filtered
             };
-            assert_eq!(answer, expected, "{list:?}");
+            assert_eq!(answer, expected, "{cap} {list:?}");
         }
     }
 }
