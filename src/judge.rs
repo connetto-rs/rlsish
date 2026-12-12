@@ -9,10 +9,7 @@ use core::{fmt::Write, ops::ControlFlow};
 
 use sql_traits::prelude::*;
 use sqlparser::{
-    ast::{
-        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax, Value,
-        visit_expressions, visit_expressions_mut,
-    },
+    ast::{Expr, FunctionArguments, IsNullSyntax, Value, visit_expressions, visit_expressions_mut},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -600,39 +597,6 @@ pub(crate) fn truth<DB: DatabaseLike>(
     )?)
 }
 
-/// The setting `expression` reads when it is `current_setting` of a name
-/// written in place.
-pub(crate) fn setting_read(expression: &Expr) -> Option<&str> {
-    let Expr::Function(function) = expression else {
-        return None;
-    };
-    let FunctionArguments::List(list) = &function.args else {
-        return None;
-    };
-    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(name))), rest) =
-        list.args.split_first()?
-    else {
-        return None;
-    };
-    let Value::SingleQuotedString(name) = &name.value else {
-        return None;
-    };
-    let plain = match rest {
-        [] => true,
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(flag)))] => {
-            matches!(flag.value, Value::Boolean(_))
-        }
-        _ => false,
-    };
-    (plain
-        && function.name.0.len() == 1
-        && function
-            .name
-            .to_string()
-            .eq_ignore_ascii_case("current_setting"))
-    .then_some(name.as_str())
-}
-
 /// Whether `expression` reads the role the session acts as.
 pub(crate) fn acting_role_read(expression: &Expr) -> bool {
     let Expr::Function(function) = expression else {
@@ -1137,5 +1101,60 @@ mod tests {
         };
         assert_eq!(answer("alice"), Answer::Allowed);
         assert_eq!(answer("bob"), Answer::Filtered);
+    }
+
+    #[test]
+    fn a_setting_name_cast_to_text_reads_the_request() {
+        for policy in [
+            "owner = current_setting('app.user_id'::text, true)",
+            "owner = caller()",
+        ] {
+            let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+                "CREATE ROLE app;
+                CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+                GRANT SELECT ON docs TO app;
+                CREATE FUNCTION caller() RETURNS TEXT LANGUAGE sql STABLE
+                    AS $$ SELECT current_setting('app.user_id'::text, true) $$;
+                ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY own ON docs USING ({policy});"
+            ))
+            .expect("the schema parses");
+            let deployment = Deployment::new(
+                "app",
+                ["app"],
+                vec![
+                    SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+                        .expect("a caller setting")
+                        .may_be_unset(),
+                ],
+            )
+            .expect("a deployment");
+            let docs = database.tables().next().expect("the table exists");
+            let judge = Judge::new(
+                &database,
+                &deployment,
+                docs,
+                Statement::Select { columns: &["id"] },
+                "app",
+            )
+            .expect("the judge");
+            let row: Image = [
+                ("id".into(), Some("1".into())),
+                ("owner".into(), Some("alice".into())),
+            ]
+            .into_iter()
+            .collect();
+            let answer = |user: &str| {
+                let request = Request {
+                    role: "app".into(),
+                    settings: BTreeMap::from([("app.user_id".into(), user.into())]),
+                };
+                judge
+                    .answer(&request, Some(&row), None)
+                    .expect("the row is judged")
+            };
+            assert_eq!(answer("alice"), Answer::Allowed, "{policy}");
+            assert_eq!(answer("bob"), Answer::Filtered, "{policy}");
+        }
     }
 }
