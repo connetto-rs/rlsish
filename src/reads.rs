@@ -26,7 +26,7 @@ use sqlparser::{
 
 use crate::{
     Error, Image, Request, Statement,
-    judge::{acting_role_read, parse, predicate, quote_identifier, truth},
+    judge::{acting_role_read, gate_parts, parse, predicate, quote_identifier, truth},
 };
 
 /// One place a statement's policies read a table, with the condition a row of
@@ -149,21 +149,26 @@ pub fn reads<'db, DB: DatabaseLike>(
     role: &str,
 ) -> Result<Reads, Error> {
     let walk = walked(database, table, statement, role)?;
-    let mut distinct: Vec<Read> = Vec::with_capacity(walk.reads.len());
-    for read in walk.reads {
-        if !distinct.contains(&read) {
-            distinct.push(read);
-        }
-    }
     let mut named = walk.settings;
     named.extend(walk.written);
     Ok(Reads {
-        reads: distinct,
+        reads: distinct(walk.reads),
         settings: Settings {
             named,
             every: walk.every_setting,
         },
     })
+}
+
+/// `reads` with each read listed once, in the order first met.
+fn distinct(reads: Vec<Read>) -> Vec<Read> {
+    let mut distinct: Vec<Read> = Vec::with_capacity(reads.len());
+    for read in reads {
+        if !distinct.contains(&read) {
+            distinct.push(read);
+        }
+    }
+    distinct
 }
 
 /// What a statement's policies read, the answer to [`reads`].
@@ -259,6 +264,7 @@ fn walked<'db, DB: DatabaseLike>(
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
+        clock: false,
         depth: 0,
     };
     let scope = Scope {
@@ -379,6 +385,9 @@ struct Walk<'db, DB: DatabaseLike> {
     written: BTreeSet<String>,
     /// Whether some setting read or helper body leaves the setting unnamed.
     every_setting: bool,
+    /// Whether some expression reads the clock, or some helper body the walk
+    /// does not read through may.
+    clock: bool,
     /// How many bodies and read tables' policies the walk stands inside.
     depth: usize,
 }
@@ -682,6 +691,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
         {
             self.every_setting = true;
+            self.clock = true;
             for called in function.referenced_functions(self.database)? {
                 self.function(called, scope)?;
             }
@@ -701,6 +711,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         }
         let Some(text) = function.body() else {
             self.every_setting = true;
+            self.clock = true;
             return Ok(());
         };
         for statement in Parser::parse_sql(&PostgreSqlDialect {}, text)? {
@@ -740,16 +751,24 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
 
     /// Adds to `relevant` the `SELECT` gates `member`'s policies put on its
     /// rows for `role`, attributed to `items[0]`, after checking that `role`
-    /// may read every member column `pairs` and `relevant` name.
+    /// may read every member column `pairs` and `relevant` name, and answers
+    /// the term's dependencies and whether their walk or `relevant` reads the
+    /// clock.
+    ///
+    /// A gate that reads more than the member row and the session is
+    /// attributed part by part, its permissive disjunction and each
+    /// restrictive term, and adds the conjunction of the parts that read only
+    /// them. The parts left out make every read of the member policies a
+    /// dependency.
     fn member_gates(
-        &self,
+        &mut self,
         member: &'db DB::Table,
         role: &'db DB::Role,
         items: &[Item<'_>],
         scope: Scope<'_, 'db, DB>,
         pairs: &[(String, String)],
         relevant: &mut Vec<Expr>,
-    ) -> Result<(), Error> {
+    ) -> Result<(Vec<Read>, bool), Error> {
         let mut read: Vec<String> = pairs.iter().map(|(_, member)| member.clone()).collect();
         for condition in relevant.iter() {
             let _ = visit_expressions(condition, |expression| {
@@ -766,24 +785,57 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         if !(Statement::Select { columns: &read }).privileged(self.database, member, role)? {
             return Err(Error::NotATerm("the role may not read the member columns"));
         }
-        match member.row_security(RowStatement::Select, role, self.database)? {
-            RowSecurity::Exempt(_) => {}
+        let gates = match member.row_security(RowStatement::Select, role, self.database)? {
+            RowSecurity::Exempt(_) => Vec::new(),
             RowSecurity::InfiniteRecursion { .. } => {
                 return Err(Error::NotATerm("the member table's policies recurse"));
             }
-            RowSecurity::Gated(gates) => {
-                for gate in &gates {
-                    let Some(gate) = self.attributed(parse(&predicate(gate))?, items, 0, scope)?
-                    else {
-                        return Err(Error::NotATerm(
-                            "a member table policy reads more than the member row and the session",
-                        ));
-                    };
-                    relevant.push(gate);
-                }
+            RowSecurity::Gated(gates) => gates,
+        };
+        let mut left_out = false;
+        for gate in &gates {
+            if let Some(whole) = self.attributed(parse(&predicate(gate))?, items, 0, scope)? {
+                relevant.push(whole);
+                continue;
             }
+            left_out = true;
+            let mut kept = None;
+            for part in gate_parts(gate) {
+                let Some(part) = self.attributed(parse(&part)?, items, 0, scope)? else {
+                    continue;
+                };
+                kept = Some(match kept {
+                    None => part,
+                    Some(conjunction) => Expr::BinaryOp {
+                        left: Box::new(conjunction),
+                        op: BinaryOperator::And,
+                        right: Box::new(part),
+                    },
+                });
+            }
+            relevant.extend(kept);
         }
-        Ok(())
+        let (dependencies, dependencies_read_clock) = if left_out {
+            let walk = walked(
+                self.database,
+                member,
+                Statement::Select { columns: &[] },
+                role.name(),
+            )?;
+            if walk.reads.is_empty() {
+                return Err(Error::NotATerm(
+                    "a member table policy reads more than the member row and the session \
+                     but reads no table",
+                ));
+            }
+            (distinct(walk.reads), walk.clock)
+        } else {
+            (Vec::new(), false)
+        };
+        for condition in relevant.iter() {
+            self.expression(condition, scope)?;
+        }
+        Ok((dependencies, dependencies_read_clock || self.clock))
     }
 
     /// Rewrites one node of a conjunct whose children are already rewritten,
@@ -941,6 +993,7 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
         self.walk.setting(expression);
+        self.walk.clock |= reads_clock(expression);
         if let Expr::Function(call) = expression
             && !acting_role_read(expression)
             && let Err(error) = self.walk.call(call, self.scope)
@@ -1016,6 +1069,40 @@ pub(crate) fn setting_read(expression: &Expr) -> Option<SettingRead<'_>> {
         _ => None,
     };
     Some(name.map_or(SettingRead::Computed, SettingRead::Named))
+}
+
+/// Whether `expression` calls a function answering the current date or time.
+fn reads_clock(expression: &Expr) -> bool {
+    let Expr::Function(function) = expression else {
+        return false;
+    };
+    let called = match function.name.0.as_slice() {
+        [name] => name,
+        [schema, name]
+            if schema
+                .as_ident()
+                .is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_catalog")) =>
+        {
+            name
+        }
+        _ => return false,
+    };
+    called.as_ident().is_some_and(|name| {
+        [
+            "now",
+            "current_timestamp",
+            "current_date",
+            "current_time",
+            "localtime",
+            "localtimestamp",
+            "clock_timestamp",
+            "statement_timestamp",
+            "transaction_timestamp",
+            "timeofday",
+        ]
+        .iter()
+        .any(|clock| name.value.eq_ignore_ascii_case(clock))
+    })
 }
 
 /// The text of a string literal, bare or cast to `text`.
@@ -1291,7 +1378,8 @@ fn target(name: &ObjectName) -> Option<TargetName<'_>> {
 
 /// A membership filter on a table, which admits a row when some row of the
 /// member table holds the row's values in its paired columns and meets the
-/// member read's relevance.
+/// member read's relevance, and, when the term has dependencies, passes the
+/// member table's policies that read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Term {
@@ -1301,6 +1389,16 @@ pub struct Term {
     role: String,
     #[cfg_attr(feature = "serde", serde(with = "crate::persisted::listed"))]
     conditions: Vec<Expr>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    dependencies: Vec<Read>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "core::ops::Not::not")
+    )]
+    reads_clock: bool,
 }
 
 impl Term {
@@ -1316,6 +1414,25 @@ impl Term {
     #[must_use]
     pub fn pairs(&self) -> &[(String, String)] {
         &self.pairs
+    }
+
+    /// Every read the member table's `SELECT` policies make for the acting
+    /// role, as [`reads`] lists them, when some part of those policies reads
+    /// more than the member row and the session and so is not in the member
+    /// read's relevance, and empty when the relevance is the whole filter on
+    /// the member rows.
+    #[must_use]
+    pub fn dependencies(&self) -> &[Read] {
+        &self.dependencies
+    }
+
+    /// Whether the member read's relevance or the walk behind the
+    /// dependencies reads the current date or time, through the helpers they
+    /// call too, or enters a helper body that is not SQL or has no text and
+    /// so may.
+    #[must_use]
+    pub const fn reads_clock(&self) -> bool {
+        self.reads_clock
     }
 
     /// Each condition of the member row that compares a member column with
@@ -1353,13 +1470,17 @@ impl Term {
 /// `EXISTS (SELECT … FROM member WHERE member.column = table.column AND …)`.
 ///
 /// Every condition of the subquery other than the pairs must read only the
-/// member row and the session, and the member table's own policies must not
-/// filter it for `role`, so that the description is the whole filter.
+/// member row and the session. The parts of the member table's policies for
+/// `role` that read only the member row and the session join the member
+/// read's relevance, and when any other part filters the member rows, the
+/// tables the policies read become the term's dependencies.
 ///
 /// # Errors
 ///
-/// Returns [`Error::NotATerm`] for any other expression, and an [`Error`]
-/// when the role is not declared or the schema cannot answer.
+/// Returns [`Error::NotATerm`] for any other expression, when the member
+/// table's policies recurse, or when a part left out of the relevance reads
+/// no table, and an [`Error`] when the role is not declared, a read of the
+/// member policies cannot be followed or the schema cannot answer.
 pub fn term<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
@@ -1371,7 +1492,7 @@ pub fn term<'db, DB: DatabaseLike>(
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
     let (outer, select, from) = membership(expression)?;
-    let walk = Walk {
+    let mut walk = Walk {
         database,
         reads: Vec::new(),
         reached: Vec::new(),
@@ -1379,6 +1500,7 @@ pub fn term<'db, DB: DatabaseLike>(
         settings: BTreeSet::new(),
         written: BTreeSet::new(),
         every_setting: false,
+        clock: false,
         depth: 0,
     };
     let scope = Scope {
@@ -1452,12 +1574,15 @@ pub fn term<'db, DB: DatabaseLike>(
     if pairs.is_empty() {
         return Err(Error::NotATerm("no member column is paired with a column"));
     }
-    walk.member_gates(member, role, &naming.items, scope, &pairs, &mut relevant)?;
+    let (dependencies, reads_clock) =
+        walk.member_gates(member, role, &naming.items, scope, &pairs, &mut relevant)?;
     Ok(Term {
         member: Read::of(member, conjunction(&relevant)),
         pairs,
         role: role_name.to_owned(),
         conditions: relevant,
+        dependencies,
+        reads_clock,
     })
 }
 
@@ -1855,7 +1980,6 @@ mod tests {
         let database = database();
         let docs = table(&database, "docs");
         for written in [
-            "team IN (SELECT team FROM members)",
             "team IN (SELECT b.user_id FROM blocks b JOIN members m ON true)",
             "id IN (SELECT 1 FROM blocks)",
             "team = 'red'",
@@ -1866,6 +1990,200 @@ mod tests {
                 "{written}: {described:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_term_lists_the_tables_the_member_policies_read_as_its_dependencies() {
+        let database = database();
+        let docs = table(&database, "docs");
+        let described = term(
+            &database,
+            docs,
+            &filter(
+                "EXISTS (SELECT 1 FROM members m WHERE m.team = docs.team \
+                 AND m.user_id = current_setting('app.user_id', true))",
+            ),
+            "app",
+        )
+        .expect("a membership filter");
+        let names: Vec<&str> = described.dependencies().iter().map(Read::name).collect();
+        assert_eq!(names, ["blocks"]);
+        assert_eq!(
+            described.dependencies(),
+            reads(&database, table(&database, "members"), SELECT, "app")
+                .expect("reads")
+                .reads()
+        );
+        let concerns = |user| {
+            described
+                .member()
+                .concerns(
+                    &database,
+                    &deployment(),
+                    &caller(user),
+                    &member("alice", "true"),
+                )
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice"));
+        assert!(!concerns("bob"));
+        let unguarded = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE members (team TEXT, user_id TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON members, docs TO app;",
+        )
+        .expect("the schema parses");
+        let described = term(
+            &unguarded,
+            table(&unguarded, "docs"),
+            &filter("team IN (SELECT team FROM members)"),
+            "app",
+        )
+        .expect("a membership filter");
+        assert_eq!(described.dependencies(), []);
+    }
+
+    #[test]
+    fn a_term_follows_a_definer_helper_in_a_member_policy_and_keeps_the_rest_of_its_gate() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE ROLE keeper;
+             CREATE TABLE organizations (id INT PRIMARY KEY, blocked BOOLEAN NOT NULL);
+             CREATE TABLE memberships (organization_id INT, user_id TEXT);
+             CREATE TABLE team_members (organization_id INT, team TEXT, user_id TEXT,
+                 active BOOLEAN);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON organizations, memberships, team_members, docs TO app, keeper;
+             CREATE FUNCTION member_organizations() RETURNS SETOF INT LANGUAGE sql STABLE
+                 SECURITY DEFINER AS $$ SELECT m.organization_id FROM memberships m
+                 WHERE m.user_id = current_setting('app.user_id', true) $$;
+             ALTER FUNCTION member_organizations() OWNER TO keeper;
+             ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY unblocked ON memberships TO keeper USING (organization_id IN
+                 (SELECT o.id FROM organizations o WHERE NOT o.blocked));
+             ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY of_my_organizations ON team_members FOR SELECT TO app
+                 USING (organization_id IN (SELECT * FROM member_organizations()));
+             CREATE POLICY active ON team_members AS RESTRICTIVE FOR SELECT TO app
+                 USING (active);",
+        )
+        .expect("the schema parses");
+        let described = term(
+            &database,
+            table(&database, "docs"),
+            &filter(
+                "team IN (SELECT team FROM team_members \
+                 WHERE user_id = current_setting('app.user_id', true))",
+            ),
+            "app",
+        )
+        .expect("a membership filter");
+        let names: Vec<&str> = described.dependencies().iter().map(Read::name).collect();
+        assert_eq!(names, ["memberships", "organizations"]);
+        let row = |active: &str| -> Image {
+            [
+                ("organization_id".into(), Some("1".into())),
+                ("team".into(), Some("red".into())),
+                ("user_id".into(), Some("alice".into())),
+                ("active".into(), Some(active.into())),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let concerns = |user, active| {
+            described
+                .member()
+                .concerns(&database, &deployment(), &caller(user), &row(active))
+                .expect("the relevance evaluates")
+        };
+        assert!(concerns("alice", "true"));
+        assert!(!concerns("alice", "false"));
+        assert!(!concerns("bob", "true"));
+        let deployment = deployment();
+        let compared = described
+            .comparisons(&database, &deployment)
+            .expect("the member row is read");
+        assert_eq!(compared.len(), 1);
+    }
+
+    #[test]
+    fn a_term_reports_whether_its_member_policies_read_the_clock() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE blocks (team TEXT, expires_at TIMESTAMPTZ);
+             CREATE TABLE teams (team TEXT);
+             CREATE TABLE members (team TEXT, user_id TEXT, expires_at TIMESTAMPTZ);
+             CREATE TABLE stamped (team TEXT, user_id TEXT, expires_at TIMESTAMPTZ);
+             CREATE TABLE blocked (team TEXT, user_id TEXT);
+             CREATE TABLE listed (team TEXT, user_id TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON blocks, teams, members, stamped, blocked, listed, docs TO app;
+             CREATE FUNCTION blocking() RETURNS SETOF TEXT LANGUAGE sql STABLE
+                 AS $$ SELECT b.team FROM blocks b WHERE b.expires_at > now() $$;
+             ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE stamped ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE blocked ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE listed ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY current ON members USING (expires_at > now());
+             CREATE POLICY current ON stamped USING (expires_at > CURRENT_TIMESTAMP);
+             CREATE POLICY unblocked ON blocked USING (NOT (team IN (SELECT * FROM blocking())));
+             CREATE POLICY listed ON listed USING (team IN (SELECT t.team FROM teams t));",
+        )
+        .expect("the schema parses");
+        let described = |member: &str| {
+            let described = term(
+                &database,
+                table(&database, "docs"),
+                &filter(&format!(
+                    "team IN (SELECT team FROM {member} \
+                     WHERE user_id = current_setting('app.user_id', true))"
+                )),
+                "app",
+            )
+            .unwrap_or_else(|error| panic!("{member}: {error:?}"));
+            let names: Vec<String> = described
+                .dependencies()
+                .iter()
+                .map(|read| read.name().to_owned())
+                .collect();
+            (names, described.reads_clock())
+        };
+        assert_eq!(described("members"), (vec![], true));
+        assert_eq!(described("stamped"), (vec![], true));
+        assert_eq!(described("blocked"), (vec!["blocks".to_owned()], true));
+        assert_eq!(described("listed"), (vec!["teams".to_owned()], false));
+        let unread = term(
+            &database,
+            table(&database, "docs"),
+            &filter("team IN (SELECT team FROM teams)"),
+            "app",
+        )
+        .expect("a membership filter");
+        assert!(!unread.reads_clock());
+    }
+
+    #[test]
+    fn a_member_policy_left_out_of_the_relevance_and_reading_no_table_is_refused() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE members (team TEXT, user_id TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
+             GRANT SELECT ON members, docs TO app;
+             ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY opaque ON members USING (EXISTS (SELECT 1));",
+        )
+        .expect("the schema parses");
+        let described = term(
+            &database,
+            table(&database, "docs"),
+            &filter("team IN (SELECT team FROM members)"),
+            "app",
+        );
+        assert!(
+            matches!(described, Err(Error::NotATerm(_))),
+            "{described:?}"
+        );
     }
 
     #[test]
