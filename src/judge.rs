@@ -8,15 +8,15 @@ use core::{fmt::Write, ops::ControlFlow};
 
 use sql_traits::prelude::*;
 use sqlparser::{
-    ast::{
-        CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
-        visit_expressions_mut,
-    },
+    ast::{CastKind, DataType, Expr, FunctionArguments, Value, visit_expressions_mut},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 
-use crate::{Error, Image, Request};
+use crate::{
+    Error, Image, Request,
+    reads::{SettingRead, setting_read},
+};
 
 pub(crate) const INSUFFICIENT_PRIVILEGE: &str = "42501";
 pub(crate) const INFINITE_RECURSION: &str = "42P17";
@@ -219,13 +219,12 @@ pub(crate) fn truth<DB: DatabaseLike>(
         } else if login_role_read(expression) {
             *expression =
                 Expr::Value(Value::SingleQuotedString(deployment.login_role().into()).into());
-        } else if let Some(value) = setting_read(expression).and_then(|name| {
-            request
+        } else if let Some(SettingRead::Named(name)) = setting_read(expression)
+            && let Some((_, value)) = request
                 .settings
                 .iter()
                 .find(|(set, _)| set.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value)
-        }) {
+        {
             *expression = Expr::Cast {
                 kind: CastKind::Cast,
                 expr: Box::new(Expr::Value(Value::SingleQuotedString(value.clone()).into())),
@@ -268,39 +267,6 @@ pub(crate) fn truth<DB: DatabaseLike>(
         IdentifierCase::AsWritten,
         &assumptions,
     )?)
-}
-
-/// The setting `expression` reads when it is `current_setting` of a name
-/// written in place.
-pub(crate) fn setting_read(expression: &Expr) -> Option<&str> {
-    let Expr::Function(function) = expression else {
-        return None;
-    };
-    let FunctionArguments::List(list) = &function.args else {
-        return None;
-    };
-    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(name))), rest) =
-        list.args.split_first()?
-    else {
-        return None;
-    };
-    let Value::SingleQuotedString(name) = &name.value else {
-        return None;
-    };
-    let plain = match rest {
-        [] => true,
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(flag)))] => {
-            matches!(flag.value, Value::Boolean(_))
-        }
-        _ => false,
-    };
-    (plain
-        && function.name.0.len() == 1
-        && function
-            .name
-            .to_string()
-            .eq_ignore_ascii_case("current_setting"))
-    .then_some(name.as_str())
 }
 
 /// Whether `expression` reads the role the session acts as.

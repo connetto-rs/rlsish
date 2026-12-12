@@ -967,10 +967,10 @@ impl<DB: DatabaseLike> Walk<'_, DB> {
     fn setting(&mut self, expression: &Expr) {
         match setting_read(expression) {
             Some(SettingRead::Named(name)) if self.depth == 0 => {
-                self.written.insert(name);
+                self.written.insert(name.to_ascii_lowercase());
             }
             Some(SettingRead::Named(name)) => {
-                self.settings.insert(name);
+                self.settings.insert(name.to_ascii_lowercase());
             }
             Some(SettingRead::Computed) => self.every_setting = true,
             None => {}
@@ -979,15 +979,15 @@ impl<DB: DatabaseLike> Walk<'_, DB> {
 }
 
 /// What a `current_setting` call reads.
-pub(crate) enum SettingRead {
-    /// The setting named in place, lowercased.
-    Named(String),
+pub(crate) enum SettingRead<'a> {
+    /// The setting named in place, as written.
+    Named(&'a str),
     /// A setting whose name the call computes.
     Computed,
 }
 
 /// What `expression` reads when it calls `current_setting`.
-pub(crate) fn setting_read(expression: &Expr) -> Option<SettingRead> {
+pub(crate) fn setting_read(expression: &Expr) -> Option<SettingRead<'_>> {
     let Expr::Function(function) = expression else {
         return None;
     };
@@ -1015,9 +1015,7 @@ pub(crate) fn setting_read(expression: &Expr) -> Option<SettingRead> {
         },
         _ => None,
     };
-    Some(name.map_or(SettingRead::Computed, |name| {
-        SettingRead::Named(name.to_ascii_lowercase())
-    }))
+    Some(name.map_or(SettingRead::Computed, SettingRead::Named))
 }
 
 /// The text of a string literal, bare or cast to `text`.

@@ -186,7 +186,10 @@ pub fn set_residual<DB: DatabaseLike>(
                 let Some(SettingRead::Named(name)) = setting_read(expression) else {
                     return ControlFlow::Continue(());
                 };
-                let Some(position) = columns.iter().position(|column| *column == name) else {
+                let Some(position) = columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                else {
                     return ControlFlow::Continue(());
                 };
                 match parse(&format!(
