@@ -3,9 +3,10 @@ use alloc::{
     collections::BTreeMap,
     format,
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
-use core::{fmt::Write, ops::ControlFlow};
+use core::ops::ControlFlow;
 
 use sql_traits::prelude::*;
 use sqlparser::{
@@ -527,19 +528,28 @@ fn may_raise<DB: DatabaseLike>(
 /// under `OR`, the restrictive ones under `AND` onto that, and nothing
 /// permitted without a permissive one.
 pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
+    gate_parts(gate).join(" AND ")
+}
+
+/// The predicates a row must meet each of to pass `gate`, the disjunction of
+/// its permissive terms first and then each restrictive term, or `false`
+/// alone when no permissive term applies.
+pub(crate) fn gate_parts<P>(gate: &RowGate<'_, P>) -> Vec<String> {
     if gate.permissive().is_empty() {
-        return "false".into();
+        return vec!["false".into()];
     }
     let permissive: Vec<String> = gate
         .permissive()
         .iter()
         .map(|term| format!("({})", term.expression().expression()))
         .collect();
-    let mut predicate = format!("({})", permissive.join(" OR "));
-    for term in gate.restrictive() {
-        let _ = write!(predicate, " AND ({})", term.expression().expression());
-    }
-    predicate
+    let mut parts = vec![format!("({})", permissive.join(" OR "))];
+    parts.extend(
+        gate.restrictive()
+            .iter()
+            .map(|term| format!("({})", term.expression().expression())),
+    );
+    parts
 }
 
 /// What `expression` can evaluate to on the row `image` holds, read by `request`.
