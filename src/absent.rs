@@ -1,8 +1,8 @@
 use alloc::{collections::BTreeMap, string::ToString};
 use core::ops::ControlFlow;
 
-use sql_traits::prelude::*;
-use sqlparser::ast::{Expr, visit_expressions};
+use sql_traits::{prelude::*, utils::walk::walk_expressions};
+use sqlparser::ast::Expr;
 
 use crate::{
     Error, Image, Request, Statement,
@@ -85,7 +85,7 @@ pub fn absent_caller<DB: DatabaseLike>(
 /// The first setting `leaf` reads that `request` sets to its absent value.
 fn absent_read(leaf: &Expr, request: &Request) -> Option<alloc::string::String> {
     let mut found = None;
-    let _ = visit_expressions(leaf, |expression| {
+    let _ = walk_expressions(leaf, |expression| {
         if let Some(SettingRead::Named(name)) = setting_read(expression)
             && let Some(name) = request
                 .settings

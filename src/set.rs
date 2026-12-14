@@ -1,8 +1,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use core::{borrow::Borrow, ops::ControlFlow};
 
-use sql_traits::prelude::*;
-use sqlparser::ast::visit_expressions_mut;
+use sql_traits::{prelude::*, utils::walk::walk_expressions_mut};
 
 use crate::{
     Answer, Error, Request, ResidualGate, Statement,
@@ -207,7 +206,7 @@ pub fn set_residual<DB: DatabaseLike>(
         |predicate, relation, alias| {
             let mut predicate = parse(&predicate)?;
             let mut failure = None;
-            let _ = visit_expressions_mut(&mut predicate, |expression| {
+            let _ = walk_expressions_mut(&mut predicate, |expression| {
                 let Some(SettingRead::Named(name)) = setting_read(expression) else {
                     return ControlFlow::Continue(());
                 };

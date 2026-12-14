@@ -7,11 +7,14 @@ use alloc::{
 };
 use core::ops::ControlFlow;
 
-use sql_traits::{prelude::*, utils::identifier_resolution::stored_identifier};
-use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, visit_expressions,
-    visit_expressions_mut, visit_relations, visit_relations_mut,
+use sql_traits::{
+    prelude::*,
+    utils::{
+        identifier_resolution::stored_identifier,
+        walk::{walk_expressions, walk_expressions_mut, walk_relations, walk_relations_mut},
+    },
 };
+use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart};
 
 use crate::{
     Answer, Error, Image, Statement,
@@ -418,7 +421,7 @@ fn leaves(permissive: &[Expr], restrictive: &[Expr]) -> (Vec<String>, Combinatio
 fn qualified<DB: DatabaseLike>(database: &DB, expression: &Expr) -> Result<Expr, Error> {
     let mut expression = expression.clone();
     let mut failure = None;
-    let _ = visit_relations_mut(&mut expression, |name| {
+    let _ = walk_relations_mut(&mut expression, |name| {
         match relation_schema(database, name) {
             Ok(Some(schema)) => qualify(name, schema),
             Ok(None) => {}
@@ -432,7 +435,7 @@ fn qualified<DB: DatabaseLike>(database: &DB, expression: &Expr) -> Result<Expr,
     if let Some(error) = failure {
         return Err(error);
     }
-    let _ = visit_expressions_mut(&mut expression, |expression| {
+    let _ = walk_expressions_mut(&mut expression, |expression| {
         let read = match &*expression {
             Expr::Identifier(column) => Some(column),
             Expr::CompoundIdentifier(parts) => parts.last(),
@@ -546,7 +549,7 @@ fn unusable_schema<DB: DatabaseLike>(
                 .is_none_or(|found| found.has_usage(role, database));
         (!usable).then(|| schema.into_owned())
     };
-    let named = visit_expressions(expression, |expression| {
+    let named = walk_expressions(expression, |expression| {
         let refusal = match expression {
             Expr::Function(call) => {
                 match database.functions_reached_by(call, IdentifierCase::AsWritten) {
@@ -580,7 +583,7 @@ fn unusable_schema<DB: DatabaseLike>(
     if let ControlFlow::Break(found) = named {
         return found.map(Some);
     }
-    let read = visit_relations(expression, |name| {
+    let read = walk_relations(expression, |name| {
         let Some(name) = target(name) else {
             return ControlFlow::Continue(());
         };

@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ops::ControlFlow;
 
-use sql_traits::prelude::*;
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value, visit_expressions};
+use sql_traits::{prelude::*, utils::walk::walk_expressions};
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
 use crate::{
     Error, Image, Request, Statement,
@@ -189,7 +189,7 @@ fn settle(
 
 /// Whether `clause` names a column anywhere.
 fn reads_column(clause: &Expr) -> bool {
-    visit_expressions(clause, |expression| match expression {
+    walk_expressions(clause, |expression| match expression {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
