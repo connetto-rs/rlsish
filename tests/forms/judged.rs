@@ -1,0 +1,59 @@
+/// What `statement` does to the `docs` row `(1, owner, org)` for `app` setting
+/// `settings`, under `docs` created with row security and then `sql`.
+fn judged(
+    sql: &str,
+    statement: rlsish::Statement<'_>,
+    settings: &[(&str, &str)],
+    (owner, org): (&str, i32),
+) -> Result<rlsish::Answer, Box<dyn std::error::Error>> {
+    use sql_traits::prelude::*;
+    use sqlparser::ast::DataType;
+
+    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&format!(
+        "CREATE ROLE app;
+         CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, org INT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         {sql}"
+    ))?;
+    let deployment = Deployment::new(
+        "app",
+        ["app"],
+        vec![
+            SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))?
+                .may_be_unset(),
+            SessionSetting::value(
+                "app.orgs",
+                SettingValue::Set {
+                    element: DataType::Int(None),
+                    packing: SetPacking::Delimited(",".into()),
+                },
+            )?
+            .may_be_unset(),
+        ],
+    )?;
+    let docs = database
+        .tables()
+        .find(|table| table.table_name() == "docs")
+        .ok_or("no docs table")?;
+    let row: rlsish::Image = [
+        ("id".into(), Some("1".into())),
+        ("owner".into(), Some(owner.into())),
+        ("org".into(), Some(org.to_string())),
+    ]
+    .into_iter()
+    .collect();
+    let request = rlsish::Request {
+        role: "app".into(),
+        settings: settings
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect(),
+    };
+    let (existing, resulting) = match statement {
+        rlsish::Statement::Insert { .. } => (None, Some(&row)),
+        _ => (Some(&row), None),
+    };
+    Ok(rlsish::judge(
+        &database, &deployment, docs, statement, &request, existing, resulting,
+    )?)
+}

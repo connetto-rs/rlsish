@@ -18,12 +18,15 @@ mod set;
 #[cfg(feature = "parity")]
 pub mod parity;
 
+#[doc = include_str!("../FORMS.md")]
+pub mod forms {}
+
 pub use absent::absent_caller;
 pub use error::Error;
 pub use image::Image;
-pub use judge::{Answer, Statement, judge};
+pub use judge::{Answer, Judge, Statement, judge};
 pub use reads::{Read, Reads, Settings, Term, reads, term};
 pub use request::Request;
-pub use residual::{Residual, ResidualGate, residual};
+pub use residual::{Combination, Residual, ResidualGate, residual};
 pub use rule::{Rule, read_rule};
 pub use set::{SetGates, SetResidual, set_residual};
