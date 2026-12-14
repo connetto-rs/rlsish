@@ -12,13 +12,16 @@ use core::{mem, ops::ControlFlow, ptr};
 use sql_traits::{
     errors::LookupError,
     prelude::*,
-    utils::identifier_resolution::{stored_ident_name, stored_identifier},
+    utils::{
+        identifier_resolution::{stored_ident_name, stored_identifier},
+        walk::{self, walk, walk_expressions, walk_expressions_mut},
+    },
 };
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
     ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
-    TableWithJoins, Value, Visit, Visitor, visit_expressions, visit_expressions_mut,
+    TableWithJoins, Value, Visitor,
 };
 
 use crate::{
@@ -430,7 +433,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             scope,
             ctes: &ctes,
         };
-        match expression.visit(&mut visitor) {
+        match walk(expression, &mut visitor) {
             ControlFlow::Break(error) => Err(error),
             ControlFlow::Continue(()) => Ok(()),
         }
@@ -444,7 +447,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             scope,
             ctes: &ctes,
         };
-        match query.visit(&mut visitor) {
+        match walk(query, &mut visitor) {
             ControlFlow::Break(error) => Err(error),
             ControlFlow::Continue(()) => Ok(()),
         }
@@ -753,7 +756,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         scope: Scope<'_, 'db, DB>,
     ) -> Result<Option<Expr>, Error> {
         let mut failure = None;
-        let outcome = visit_expressions_mut(&mut conjunct, |expression| {
+        let outcome = walk_expressions_mut(&mut conjunct, |expression| {
             match self.session(expression, items, position, scope) {
                 Ok(true) => ControlFlow::Continue(()),
                 Ok(false) => ControlFlow::Break(()),
@@ -791,7 +794,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     ) -> Result<(Vec<Read>, bool), Error> {
         let mut read: Vec<String> = pairs.iter().map(|(_, member)| member.clone()).collect();
         for condition in relevant.iter() {
-            let _ = visit_expressions(condition, |expression| {
+            let _ = walk_expressions(condition, |expression| {
                 if let Expr::Identifier(column) = expression
                     && !read.contains(&column.value)
                 {
@@ -1113,7 +1116,7 @@ impl<DB: DatabaseLike> Walk<'_, DB> {
 
 /// Whether `expression` names a column anywhere.
 fn names_column(expression: &Expr) -> bool {
-    visit_expressions(expression, |expression| {
+    walk_expressions(expression, |expression| {
         if matches!(
             expression,
             Expr::Identifier(_) | Expr::CompoundIdentifier(_)
@@ -1130,7 +1133,7 @@ fn names_column(expression: &Expr) -> bool {
 /// column, parameter or subquery and being no bare literal.
 fn computed(expression: &Expr) -> bool {
     !matches!(expression, Expr::Value(_))
-        && visit_expressions(expression, |expression| match expression {
+        && walk_expressions(expression, |expression| match expression {
             Expr::Identifier(_)
             | Expr::CompoundIdentifier(_)
             | Expr::Subquery(_)
@@ -1253,7 +1256,7 @@ fn set_selects<'q>(body: &'q SetExpr, selects: &mut Vec<&'q Select>) {
 }
 
 /// Every name a `WITH` clause binds anywhere inside `node`.
-fn cte_names<V: Visit>(node: &V) -> BTreeSet<String> {
+fn cte_names<N: walk::Walk + ?Sized>(node: &N) -> BTreeSet<String> {
     struct Names(BTreeSet<String>);
 
     impl Visitor for Names {
@@ -1271,7 +1274,7 @@ fn cte_names<V: Visit>(node: &V) -> BTreeSet<String> {
     }
 
     let mut names = Names(BTreeSet::new());
-    let _ = node.visit(&mut names);
+    let _ = walk(node, &mut names);
     names.0
 }
 

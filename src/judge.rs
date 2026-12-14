@@ -8,9 +8,12 @@ use alloc::{
 };
 use core::ops::ControlFlow;
 
-use sql_traits::prelude::*;
+use sql_traits::{
+    prelude::*,
+    utils::walk::{walk_expressions, walk_expressions_mut},
+};
 use sqlparser::{
-    ast::{Expr, FunctionArguments, IsNullSyntax, Value, visit_expressions, visit_expressions_mut},
+    ast::{Expr, FunctionArguments, IsNullSyntax, Value},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -477,7 +480,7 @@ fn planned<DB: DatabaseLike>(
     values.sort_unstable();
     values.dedup();
     let (constant, requested): (Vec<Expr>, Vec<Expr>) = values.into_iter().partition(|value| {
-        visit_expressions(value, |value| match value {
+        walk_expressions(value, |value| match value {
             Expr::Function(_) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         })
@@ -563,7 +566,7 @@ pub(crate) fn truth<DB: DatabaseLike>(
     request: &Request,
     image: &Image,
 ) -> Result<ExpressionTruth, Error> {
-    let _ = visit_expressions_mut(&mut expression, |expression| {
+    let _ = walk_expressions_mut(&mut expression, |expression| {
         if acting_role_read(expression) {
             *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
         } else if login_role_read(expression) {
