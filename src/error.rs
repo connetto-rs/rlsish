@@ -23,7 +23,7 @@ pub enum Error {
     /// A gate reads a row version the caller did not supply.
     #[error("the statement needs the {0} row")]
     MissingImage(&'static str),
-    /// A composed policy predicate or a helper body does not parse.
+    /// A composed policy predicate does not parse.
     #[error(transparent)]
     Predicate(#[from] sqlparser::parser::ParserError),
     /// A policy, helper or [`Read`](crate::Read) names a relation the schema
