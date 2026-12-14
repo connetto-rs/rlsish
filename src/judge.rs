@@ -529,20 +529,28 @@ pub(crate) fn predicate<P>(gate: &RowGate<'_, P>) -> String {
 /// its permissive terms first and then each restrictive term, or `false`
 /// alone when no permissive term applies.
 pub(crate) fn gate_parts<P>(gate: &RowGate<'_, P>) -> Vec<String> {
-    if gate.permissive().is_empty() {
-        return vec!["false".into()];
-    }
-    let permissive: Vec<String> = gate
-        .permissive()
-        .iter()
-        .map(|term| format!("({})", term.expression().expression()))
-        .collect();
-    let mut parts = vec![format!("({})", permissive.join(" OR "))];
-    parts.extend(
+    parts(
+        gate.permissive()
+            .iter()
+            .map(|term| term.expression().expression()),
         gate.restrictive()
             .iter()
-            .map(|term| format!("({})", term.expression().expression())),
-    );
+            .map(|term| term.expression().expression()),
+    )
+}
+
+/// The predicates a row must meet each of to pass a gate of `permissive`
+/// and `restrictive` terms, as [`gate_parts`] spells them.
+pub(crate) fn parts<T: core::fmt::Display>(
+    permissive: impl Iterator<Item = T>,
+    restrictive: impl Iterator<Item = T>,
+) -> Vec<String> {
+    let permissive: Vec<String> = permissive.map(|term| format!("({term})")).collect();
+    if permissive.is_empty() {
+        return vec!["false".into()];
+    }
+    let mut parts = vec![format!("({})", permissive.join(" OR "))];
+    parts.extend(restrictive.map(|term| format!("({term})")));
     parts
 }
 

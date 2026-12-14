@@ -55,6 +55,10 @@ pub enum Error {
     /// the name again as the reader and would raise `42501`.
     #[error("the residual names schema `{0}`, on which the acting role holds no USAGE")]
     UnusableSchema(String),
+    /// A residual statement reads a system column, which the row it binds
+    /// lacks.
+    #[error("the residual reads system column `{0}`, which the bound row lacks")]
+    SystemColumn(String),
     /// A [`Judge`](crate::Judge) is asked for a request acting as another
     /// role than the one it was prepared for.
     #[error("the judge is prepared for role `{prepared}`, not `{requested}`")]
