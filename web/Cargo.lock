@@ -2611,6 +2611,8 @@ dependencies = [
  "dioxus-code",
  "dioxus-code-editor",
  "dioxus-free-icons",
+ "gloo-timers",
+ "js-sys",
  "rlsish",
  "serde",
  "serde_json",

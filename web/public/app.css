@@ -77,6 +77,54 @@ code {
     letter-spacing: -0.01em;
 }
 
+.mascot {
+    display: inline-flex;
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.mascot svg {
+    height: 42px;
+    width: auto;
+    overflow: visible;
+    fill: currentColor;
+}
+
+/* The leap's camera follows the elephant, so the jar leaves the frame. */
+.mascot svg.mascot-window {
+    overflow: hidden;
+}
+
+.mascot-clip g {
+    visibility: hidden;
+    animation: mascot-frame 90ms linear;
+}
+
+.mascot-clip g:last-child {
+    animation-fill-mode: forwards;
+}
+
+@keyframes mascot-frame {
+    from,
+    to {
+        visibility: visible;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mascot-clip g {
+        animation: none;
+    }
+
+    .mascot-clip g:first-child {
+        visibility: visible;
+    }
+}
+
 .topbar .tagline {
     flex: 1;
     min-width: 0;

@@ -4,6 +4,7 @@
 
 mod analysis;
 mod examples;
+mod mascot;
 mod settings;
 
 use std::collections::BTreeMap;
@@ -25,6 +26,7 @@ use crate::analysis::{
     GateView, ResidualView, Row, StatementReport, TableReport, analyse, answer_label,
 };
 use crate::examples::{Example, Group, examples};
+use crate::mascot::Mascot;
 use crate::settings::Settings;
 
 const REPO_URL: &str = "https://github.com/connetto-rs/rlsish";
@@ -128,6 +130,7 @@ fn App() -> Element {
         main { class: "app",
             header { class: "topbar",
                 div { class: "brand",
+                    Mascot {}
                     h1 { "rlsish" }
                 }
                 p { class: "tagline",
@@ -511,7 +514,11 @@ fn Gate(index: usize, gate: GateView) -> Element {
     } else {
         "the existing row"
     };
-    let fails = if gate.raises { "raises" } else { "filters the row" };
+    let fails = if gate.raises {
+        "raises"
+    } else {
+        "filters the row"
+    };
     let (subject, verb) = match gate.combination {
         Combination::Clause(_) => ("clause", "passes"),
         _ => ("clauses", "pass"),
