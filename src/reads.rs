@@ -10,18 +10,15 @@ use alloc::{
 use core::{mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
+    errors::LookupError,
     prelude::*,
     utils::identifier_resolution::{stored_ident_name, stored_identifier},
 };
-use sqlparser::{
-    ast::{
-        BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-        FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
-        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
-        TableWithJoins, Value, Visit, Visitor, visit_expressions, visit_expressions_mut,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
+use sqlparser::ast::{
+    BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
+    ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
+    TableWithJoins, Value, Visit, Visitor, visit_expressions, visit_expressions_mut,
 };
 
 use crate::{
@@ -717,29 +714,32 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             }
             return Ok(());
         }
-        if let Some(expression) = function.body_expression(self.database)? {
-            return self.expression(&expression, scope);
-        }
-        if let Some(statements) = function.atomic_statements(self.database)? {
-            return statements
+        let body = match function.parsed_body(self.database) {
+            Ok(body) => body,
+            Err(LookupError::FunctionBodyUnavailable { .. }) => {
+                self.every_setting = true;
+                self.clock = true;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match body {
+            ParsedBody::Return(expression) | ParsedBody::Expression(expression) => {
+                self.expression(&expression, scope)
+            }
+            ParsedBody::Statements(statements) | ParsedBody::Atomic(statements) => statements
                 .iter()
                 .filter_map(|statement| match statement {
                     SqlStatement::Query(query) => Some(query),
                     _ => None,
                 })
-                .try_for_each(|query| self.query(query, scope));
-        }
-        let Some(text) = function.body() else {
-            self.every_setting = true;
-            self.clock = true;
-            return Ok(());
-        };
-        for statement in Parser::parse_sql(&PostgreSqlDialect {}, text)? {
-            if let SqlStatement::Query(query) = statement {
-                self.query(&query, scope)?;
+                .try_for_each(|query| self.query(query, scope)),
+            ParsedBody::Select(_) | ParsedBody::PlPgSql(_) => {
+                self.every_setting = true;
+                self.clock = true;
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// `conjunct` over the columns of `items[position]` and the session
@@ -915,10 +915,13 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                 }
             }
             Expr::Subquery(query) => {
-                let Some(projected) = projection(query) else {
+                let Some(projected) = projection_mut(query) else {
                     return Ok(false);
                 };
-                *expression = Expr::Nested(Box::new(projected));
+                *expression = Expr::Nested(Box::new(mem::replace(
+                    projected,
+                    Expr::Value(Value::Null.into()),
+                )));
             }
             Expr::Exists { .. }
             | Expr::In {
@@ -946,20 +949,21 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         {
             return Ok(None);
         }
-        let returned = if let Some(expression) = function.body_expression(self.database)? {
-            expression.into_owned()
-        } else {
-            let Some(text) = function.body() else {
-                return Ok(None);
-            };
-            let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, text)?;
-            let [SqlStatement::Query(query)] = statements.as_mut_slice() else {
-                return Ok(None);
-            };
-            let Some(projected) = projection(query) else {
-                return Ok(None);
-            };
-            projected
+        let returned = match function.parsed_body(self.database) {
+            Ok(ParsedBody::Return(expression) | ParsedBody::Expression(expression)) => {
+                expression.into_owned()
+            }
+            Ok(ParsedBody::Statements(statements)) => {
+                let [SqlStatement::Query(query)] = &*statements else {
+                    return Ok(None);
+                };
+                let Some(projected) = projection(query) else {
+                    return Ok(None);
+                };
+                projected.clone()
+            }
+            Ok(_) | Err(LookupError::FunctionBodyUnavailable { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         let body = Scope {
             definer: match function.security_mode() {
@@ -1428,25 +1432,40 @@ fn column_of(
     }
 }
 
-/// Takes the expression a `SELECT` with no `FROM` returns out of `query`,
-/// absent for any other query.
-fn projection(query: &mut Query) -> Option<Expr> {
+/// The expression a `SELECT` with no `FROM` returns, absent for any other
+/// query.
+fn projection(query: &Query) -> Option<&Expr> {
     if query.with.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
         return None;
     }
-    let SetExpr::Select(select) = query.body.as_mut() else {
+    let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
     if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
         return None;
     }
-    match select.projection.as_mut_slice() {
+    match select.projection.as_slice() {
         [
             SelectItem::UnnamedExpr(expression)
             | SelectItem::ExprWithAlias {
                 expr: expression, ..
             },
-        ] => Some(mem::replace(expression, Expr::Value(Value::Null.into()))),
+        ] => Some(expression),
+        _ => None,
+    }
+}
+
+/// [`projection`] borrowed mutably.
+fn projection_mut(query: &mut Query) -> Option<&mut Expr> {
+    projection(query)?;
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return None;
+    };
+    match select.projection.first_mut()? {
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } => Some(expression),
         _ => None,
     }
 }
@@ -1793,7 +1812,7 @@ mod tests {
     use alloc::{collections::BTreeMap, vec};
     use core::fmt::Write as _;
 
-    use sqlparser::ast::DataType;
+    use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
 
     use super::*;
 
