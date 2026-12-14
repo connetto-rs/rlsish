@@ -8,13 +8,19 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{prelude::*, utils::identifier_resolution::stored_identifier};
-use sqlparser::ast::{BinaryOperator, DataType, Expr, visit_expressions, visit_relations};
+use sqlparser::ast::{
+    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, visit_expressions,
+    visit_expressions_mut, visit_relations, visit_relations_mut,
+};
 
 use crate::{
     Answer, Error, Image, Statement,
-    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, predicate, quote_identifier},
+    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parts, quote_identifier},
     reads::target,
 };
+
+/// The columns PostgreSQL gives every table besides its own.
+const SYSTEM_COLUMNS: [&str; 6] = ["tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"];
 
 /// One gate as statements PostgreSQL runs as the acting role, with the
 /// request's settings set.
@@ -310,10 +316,21 @@ pub(crate) fn rendered<DB: DatabaseLike>(
     let mut residual = Vec::with_capacity(gates.len());
     for gate in &gates {
         let raises = gate.failure() == GateFailure::Raise;
+        let qualified_terms = |terms: &[GateTerm<'_, _>]| {
+            terms
+                .iter()
+                .map(|term| qualified(database, term.expression().expression()))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let permissive = qualified_terms(gate.permissive())?;
+        let restrictive = qualified_terms(gate.restrictive())?;
         let (split, combination) = if raises {
-            (vec![predicate(gate)], Combination::Clause(0))
+            (
+                vec![parts(permissive.iter(), restrictive.iter()).join(" AND ")],
+                Combination::Clause(0),
+            )
         } else {
-            leaves(gate)
+            leaves(&permissive, &restrictive)
         };
         let mut clauses = Vec::with_capacity(split.len());
         for clause in split {
@@ -367,15 +384,14 @@ fn planning(statement: Statement<'_>, relation: &str) -> Option<String> {
     }
 }
 
-/// The leaves of a filtering gate's policies, the permissive ones under
-/// `OR` and the restrictive ones under `AND` onto them, with how they
-/// combine.
-fn leaves<P>(gate: &RowGate<'_, P>) -> (Vec<String>, Combination) {
+/// The leaves of a filtering gate's `permissive` and `restrictive` policies,
+/// the permissive ones under `OR` and the restrictive ones under `AND` onto
+/// them, with how they combine.
+fn leaves(permissive: &[Expr], restrictive: &[Expr]) -> (Vec<String>, Combination) {
     let mut leaves = Vec::new();
-    let permissive = gate
-        .permissive()
+    let permissive = permissive
         .iter()
-        .map(|term| Combination::of(term.expression().expression(), &mut leaves))
+        .map(|term| Combination::of(term, &mut leaves))
         .collect::<Vec<_>>();
     let permissive = if permissive.is_empty() {
         leaves.push("false".into());
@@ -383,13 +399,135 @@ fn leaves<P>(gate: &RowGate<'_, P>) -> (Vec<String>, Combination) {
     } else {
         Combination::joined(false, permissive)
     };
-    let restrictive = gate
-        .restrictive()
+    let restrictive = restrictive
         .iter()
-        .map(|term| Combination::of(term.expression().expression(), &mut leaves))
+        .map(|term| Combination::of(term, &mut leaves))
         .collect::<Vec<_>>();
     let combination = Combination::joined(true, core::iter::once(permissive).chain(restrictive));
     (leaves, combination)
+}
+
+/// `expression` with each relation it reads and each function outside
+/// `pg_catalog` it calls named by the schema the stored policy reached it
+/// in, so the residual reads them under any `search_path`.
+///
+/// # Errors
+///
+/// Returns [`Error::SystemColumn`] when `expression` reads a system column,
+/// and an [`Error`] when a name cannot be resolved.
+fn qualified<DB: DatabaseLike>(database: &DB, expression: &Expr) -> Result<Expr, Error> {
+    let mut expression = expression.clone();
+    let mut failure = None;
+    let _ = visit_relations_mut(&mut expression, |name| {
+        match relation_schema(database, name) {
+            Ok(Some(schema)) => qualify(name, schema),
+            Ok(None) => {}
+            Err(error) => {
+                failure = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let _ = visit_expressions_mut(&mut expression, |expression| {
+        let read = match &*expression {
+            Expr::Identifier(column) => Some(column),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        if let Some(column) = read {
+            let stored = stored_identifier(&column.value, column.quote_style.is_some());
+            if SYSTEM_COLUMNS.contains(&stored.as_ref()) {
+                failure = Some(Error::SystemColumn(stored.into_owned()));
+                return ControlFlow::Break(());
+            }
+        }
+        if let Expr::Function(call) = expression {
+            match function_schema(database, call) {
+                Ok(Some(schema)) => qualify(&mut call.name, schema),
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(error);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    failure.map_or(Ok(expression), Err)
+}
+
+/// `name` prefixed by the stored `schema`.
+fn qualify(name: &mut ObjectName, schema: String) {
+    name.0.insert(
+        0,
+        ObjectNamePart::Identifier(Ident::with_quote('"', schema)),
+    );
+}
+
+/// The stored schema of the relation the unqualified `name` reaches, absent
+/// for a qualified name, one reaching nothing, and one in the default
+/// schema.
+fn relation_schema<DB: DatabaseLike>(
+    database: &DB,
+    name: &ObjectName,
+) -> Result<Option<String>, Error> {
+    let Some(name) = target(name).filter(|name| name.schema().is_none()) else {
+        return Ok(None);
+    };
+    Ok(
+        match database.resolve_target_relation(name, IdentifierCase::AsWritten)? {
+            Some(Relation::Table(table) | Relation::ForeignTable(table)) => {
+                table.stored_table_schema().map(Cow::into_owned)
+            }
+            Some(Relation::View(view)) => view_schema(view),
+            Some(Relation::MaterializedView(view)) => view_schema(view),
+            Some(Relation::Sequence(sequence)) => {
+                sequence.stored_sequence_schema().map(Cow::into_owned)
+            }
+            None => None,
+        },
+    )
+}
+
+/// The stored schema of `view`, absent for one in the default schema.
+fn view_schema(view: &impl ViewLike) -> Option<String> {
+    view.view_schema()
+        .map(|schema| stored_identifier(schema, view.view_schema_is_quoted()).into_owned())
+}
+
+/// The stored schema every function the unqualified `call` reaches lives
+/// in, absent for a qualified call, one reaching a builtin, and one whose
+/// functions share no schema.
+fn function_schema<DB: DatabaseLike>(
+    database: &DB,
+    call: &sqlparser::ast::Function,
+) -> Result<Option<String>, Error> {
+    if call.name.0.len() != 1 {
+        return Ok(None);
+    }
+    let mut schema = None;
+    for function in database.functions_reached_by(call, IdentifierCase::AsWritten)? {
+        let name = function.target_name();
+        let reached = name
+            .schema()
+            .map(|reached| stored_identifier(reached, name.schema_is_quoted()));
+        if function.origin(database) == CatalogOrigin::Builtin {
+            return Ok(None);
+        }
+        let Some(reached) = reached else {
+            return Ok(None);
+        };
+        match &schema {
+            None => schema = Some(reached.into_owned()),
+            Some(found) if *found == reached => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(schema)
 }
 
 /// The first schema outside `pg_catalog` holding an object `expression`
@@ -570,8 +708,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_residual_names_what_the_policy_reached_under_the_creation_search_path() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+            CREATE SCHEMA crm;
+            SET search_path = crm;
+            CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
+            CREATE TABLE members (doc TEXT, member TEXT);
+            CREATE FUNCTION shared(doc TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+                AS 'SELECT true';
+            GRANT USAGE ON SCHEMA crm TO app;
+            GRANT SELECT, INSERT ON docs, members TO app;
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY own ON docs
+                USING (EXISTS (SELECT 1 FROM members m WHERE m.doc = docs.id) OR shared(id))
+                WITH CHECK (owner IN (SELECT member FROM members));",
+        )
+        .expect("the schema parses");
+        let docs = database.tables().next().expect("the table exists");
+        let read = residual(
+            &database,
+            docs,
+            Statement::Select { columns: &["id"] },
+            "app",
+        )
+        .expect("the residual");
+        assert_eq!(
+            split(&read).0,
+            [
+                "EXISTS (SELECT 1 FROM \"crm\".members m WHERE m.doc = docs.id)",
+                "\"crm\".shared(id)"
+            ]
+        );
+        let Residual::Gates { gates, .. } = residual(
+            &database,
+            docs,
+            Statement::Insert { columns: &["id"] },
+            "app",
+        )
+        .expect("the residual") else {
+            panic!("the policy gates the write");
+        };
+        let [gate] = &gates[..] else {
+            panic!("one gate in {gates:?}");
+        };
+        assert!(
+            gate.clauses[0].contains("(SELECT member FROM \"crm\".members)"),
+            "{gate:?}"
+        );
+    }
+
+    #[test]
+    fn a_residual_reading_a_system_column_is_refused() {
+        assert!(matches!(
+            residual_of_docs("CREATE POLICY own ON docs USING (ctid IN ('(0,1)'));", "app"),
+            Err(Error::SystemColumn(column)) if column == "ctid"
+        ));
+    }
+
     /// The residual of reading `docs`, gated by `policies`, as `role`.
     fn docs(policies: &str, role: &str) -> Residual {
+        residual_of_docs(policies, role).expect("the residual")
+    }
+
+    /// The residual of reading `docs`, gated by `policies`, as `role`, or
+    /// why rlsish refuses it.
+    fn residual_of_docs(policies: &str, role: &str) -> Result<Residual, Error> {
         let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
             "CREATE ROLE app;
             CREATE ROLE auditor;
@@ -592,7 +795,6 @@ mod tests {
             Statement::Select { columns: &["id"] },
             role,
         )
-        .expect("the residual")
     }
 
     /// Each leaf of the residual's one gate, as its text, and how they
