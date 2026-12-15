@@ -1,6 +1,6 @@
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
@@ -10,10 +10,13 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     prelude::*,
-    utils::walk::{walk_expressions, walk_expressions_mut},
+    utils::{
+        identifier_resolution::stored_identifier,
+        walk::{walk_expressions, walk_expressions_mut},
+    },
 };
 use sqlparser::{
-    ast::{Expr, FunctionArguments, IsNullSyntax, Value},
+    ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, IsNullSyntax, Value},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -182,6 +185,9 @@ enum Prepared {
         /// Whether the role holds the privileges the statement needs.
         privileged: bool,
         gates: Vec<Gate>,
+        /// The stored names of the columns the gates read, absent where a
+        /// gate may read the whole row.
+        read: Option<BTreeSet<String>>,
     },
 }
 
@@ -189,6 +195,8 @@ enum Prepared {
 struct Gate {
     failure: GateFailure,
     row: RowVersion,
+    /// The policies, reading the prepared role where they read the acting
+    /// role and the deployment's login role where they read the login role.
     predicate: Expr,
 }
 
@@ -218,20 +226,28 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             RowSecurity::InfiniteRecursion { .. } => {
                 Prepared::Settled(Answer::Raised(INFINITE_RECURSION.into()))
             }
-            RowSecurity::Gated(gates) => Prepared::Gated {
-                planned: planned(database, deployment, table, statement, role),
-                privileged,
-                gates: gates
+            RowSecurity::Gated(gates) => {
+                let gates: Vec<Gate> = gates
                     .iter()
                     .map(|gate| {
                         Ok(Gate {
                             failure: gate.failure(),
                             row: gate.row(),
-                            predicate: parse(&predicate(gate))?,
+                            predicate: substituted(parse(&predicate(gate))?, role, deployment),
                         })
                     })
-                    .collect::<Result<_, Error>>()?,
-            },
+                    .collect::<Result<_, Error>>()?;
+                let read = gates.iter().try_fold(BTreeSet::new(), |mut read, gate| {
+                    read.append(&mut read_columns::<DB>(table, &gate.predicate)?);
+                    Some(read)
+                });
+                Prepared::Gated {
+                    planned: planned(database, deployment, table, statement, role),
+                    privileged,
+                    gates,
+                    read,
+                }
+            }
         };
         Ok(Self {
             database,
@@ -269,40 +285,18 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             Prepared::Gated {
                 privileged: false, ..
             } => Asked::Unprivileged,
-            Prepared::Gated { gates, .. } => Asked::Gated(gates),
+            Prepared::Gated { gates, read, .. } => Asked::Gated(Gated {
+                gates,
+                read: read.as_ref(),
+                settings: setting_pins(request)?,
+            }),
         };
         Ok(RequestJudge {
             judge: self,
+            #[cfg(any(test, feature = "parity"))]
             request,
             asked,
         })
-    }
-
-    /// What each gate of `gates` that fails as `failure` can evaluate to on
-    /// the row version it reads.
-    fn truths<'g>(
-        &self,
-        gates: &'g [Gate],
-        failure: GateFailure,
-        request: &Request,
-        existing: Option<&Image>,
-        resulting: Option<&Image>,
-    ) -> Result<Vec<(&'g Gate, ExpressionTruth)>, Error> {
-        gates
-            .iter()
-            .filter(|gate| gate.failure == failure)
-            .map(|gate| {
-                let truth = truth(
-                    self.database,
-                    self.deployment,
-                    self.table,
-                    gate.predicate.clone(),
-                    request,
-                    image(gate, existing, resulting)?,
-                )?;
-                Ok((gate, truth))
-            })
-            .collect()
     }
 
     /// Whether a value of `planned`, which PostgreSQL's planner computes,
@@ -320,6 +314,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
 /// What a [`Judge`] answers for one request, on each row it is handed.
 pub struct RequestJudge<'j, 'db, DB: DatabaseLike> {
     judge: &'j Judge<'db, DB>,
+    #[cfg(any(test, feature = "parity"))]
     request: &'j Request,
     asked: Asked<'j>,
 }
@@ -333,10 +328,20 @@ enum Asked<'j> {
     /// The role lacks a privilege the statement needs.
     Unprivileged,
     /// Gates to evaluate on each row.
-    Gated(&'j [Gate]),
+    Gated(Gated<'j>),
 }
 
-impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
+/// The gates a request evaluates on each row, with what it pins of every row.
+struct Gated<'j> {
+    gates: &'j [Gate],
+    /// The stored names of the columns the gates read, every column where
+    /// absent.
+    read: Option<&'j BTreeSet<String>>,
+    /// What the request sets, as [`setting_pins`] spells it.
+    settings: Vec<Expr>,
+}
+
+impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
     /// What the statement does to one row.
     ///
     /// `existing` is the row before the statement, which reads, updates and
@@ -354,16 +359,15 @@ impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
         existing: Option<&Image>,
         resulting: Option<&Image>,
     ) -> Result<Answer, Error> {
-        let gates = match &self.asked {
+        let gated = match &self.asked {
             Asked::Settled(answer) => return Ok((*answer).clone()),
             Asked::PlanningMayRaise => return Ok(Answer::Undecided),
             Asked::Unprivileged => return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into())),
-            Asked::Gated(gates) => gates,
+            Asked::Gated(gated) => gated,
         };
+        let memo = TruthMemo::new();
         for failure in [GateFailure::Filter, GateFailure::Raise] {
-            let truths = self
-                .judge
-                .truths(gates, failure, self.request, existing, resulting)?;
+            let truths = self.truths(gated, failure, existing, resulting, &memo)?;
             let calm = truths
                 .iter()
                 .all(|(_, truth)| truth.raising == Raising::Never);
@@ -402,7 +406,7 @@ impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
         resulting: Option<&Image>,
     ) -> Result<Vec<String>, Error> {
         let judge = self.judge;
-        let gates = match &self.asked {
+        let gated = match &self.asked {
             Asked::Settled(_) | Asked::Unprivileged => return Ok(Vec::new()),
             Asked::PlanningMayRaise => {
                 let Prepared::Gated {
@@ -426,10 +430,11 @@ impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
                     .map(|value| format!("planned {value}"))
                     .collect());
             }
-            Asked::Gated(gates) => gates,
+            Asked::Gated(gated) => gated,
         };
+        let memo = TruthMemo::new();
         for failure in [GateFailure::Filter, GateFailure::Raise] {
-            let truths = judge.truths(gates, failure, self.request, existing, resulting)?;
+            let truths = self.truths(gated, failure, existing, resulting, &memo)?;
             let calm = truths
                 .iter()
                 .all(|(_, truth)| truth.raising == Raising::Never);
@@ -448,16 +453,9 @@ impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
                 if whole.raising == Raising::Never && whole.outcomes == Outcomes::TRUE {
                     continue;
                 }
-                let image = image(gate, existing, resulting)?;
+                let pins = self.column_pins(gated, image(gate, existing, resulting)?)?;
                 for (leaf, negated) in leaves(&gate.predicate, false) {
-                    let part = truth(
-                        judge.database,
-                        judge.deployment,
-                        judge.table,
-                        leaf.clone(),
-                        self.request,
-                        image,
-                    )?;
+                    let part = self.evaluated(gated, &leaf, &pins, &memo)?;
                     let outcomes = part.outcomes;
                     let (passes, fails) = if negated {
                         (outcomes.falsity, outcomes.truth || outcomes.null)
@@ -476,6 +474,54 @@ impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
             return Ok(unsettled);
         }
         Ok(Vec::new())
+    }
+
+    /// What each gate of `gated` that fails as `failure` can evaluate to on
+    /// the row version it reads.
+    fn truths<'g>(
+        &self,
+        gated: &'g Gated<'_>,
+        failure: GateFailure,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+        memo: &TruthMemo<'db>,
+    ) -> Result<Vec<(&'g Gate, ExpressionTruth)>, Error> {
+        gated
+            .gates
+            .iter()
+            .filter(|gate| gate.failure == failure)
+            .map(|gate| {
+                let pins = self.column_pins(gated, image(gate, existing, resulting)?)?;
+                Ok((gate, self.evaluated(gated, &gate.predicate, &pins, memo)?))
+            })
+            .collect()
+    }
+
+    /// The values `image` holds of the columns `gated` reads, as
+    /// [`column_pins`] spells them.
+    fn column_pins(&self, gated: &Gated<'_>, image: &Image) -> Result<Vec<Expr>, Error> {
+        column_pins(self.judge.database, self.judge.table, image, gated.read)
+    }
+
+    /// What `expression`, a part of a gate of `gated`, can evaluate to on the
+    /// row whose values `columns` pins.
+    fn evaluated(
+        &self,
+        gated: &Gated<'_>,
+        expression: &Expr,
+        columns: &[Expr],
+        memo: &TruthMemo<'db>,
+    ) -> Result<ExpressionTruth, Error> {
+        let judge = self.judge;
+        evaluated(
+            judge.database,
+            judge.deployment,
+            judge.table,
+            expression,
+            columns,
+            &gated.settings,
+            Some(memo),
+        )
     }
 }
 
@@ -612,22 +658,78 @@ pub(crate) fn truth<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     table: &DB::Table,
-    mut expression: Expr,
+    expression: Expr,
     request: &Request,
     image: &Image,
 ) -> Result<ExpressionTruth, Error> {
+    evaluated(
+        database,
+        deployment,
+        table,
+        &substituted(expression, &request.role, deployment),
+        &column_pins(database, table, image, None)?,
+        &setting_pins(request)?,
+        None,
+    )
+}
+
+/// `expression` with each read of the acting role replaced by `role` and
+/// each read of the login role by the one `deployment` declares.
+fn substituted(mut expression: Expr, role: &str, deployment: &Deployment) -> Expr {
     let _ = walk_expressions_mut(&mut expression, |expression| {
         if acting_role_read(expression) {
-            *expression = Expr::Value(Value::SingleQuotedString(request.role.clone()).into());
+            *expression = Expr::Value(Value::SingleQuotedString(role.into()).into());
         } else if login_role_read(expression) {
             *expression =
                 Expr::Value(Value::SingleQuotedString(deployment.login_role().into()).into());
         }
         ControlFlow::<()>::Continue(())
     });
+    expression
+}
+
+/// What `expression` can evaluate to where each of `columns` and
+/// `settings` holds, reusing what `memo` holds of a read under the same
+/// pins.
+fn evaluated<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    expression: &Expr,
+    columns: &[Expr],
+    settings: &[Expr],
+    memo: Option<&TruthMemo<'db>>,
+) -> Result<ExpressionTruth, Error> {
+    let mut assumptions: Vec<Assumption<'_, DB>> = columns
+        .iter()
+        .chain(settings)
+        .map(|pin| Assumption::Expression {
+            expression: pin,
+            outcomes: Outcomes::TRUE,
+        })
+        .collect();
+    assumptions.push(Assumption::Deployment(deployment));
+    let case = IdentifierCase::AsWritten;
+    Ok(match memo {
+        Some(memo) => table.truth_under_memoized(database, expression, case, &assumptions, memo),
+        None => table.truth_under(database, expression, case, &assumptions),
+    }?)
+}
+
+/// Each value `image` holds of a column of `table` named in `read`, or of
+/// every column where `read` is absent, as a condition the row meets.
+fn column_pins<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    image: &Image,
+    read: Option<&BTreeSet<String>>,
+) -> Result<Vec<Expr>, Error> {
     let mut pins = Vec::new();
     for column in table.columns(database)? {
         let name = column.stored_column_name();
+        if read.is_some_and(|read| !read.contains(&*name)) {
+            continue;
+        }
         let Some(value) = image.value(&name) else {
             continue;
         };
@@ -644,6 +746,13 @@ pub(crate) fn truth<DB: DatabaseLike>(
             pins.push(pin);
         }
     }
+    Ok(pins)
+}
+
+/// Each setting `request` sets, read either way `current_setting` reads it,
+/// as a condition the session meets.
+fn setting_pins(request: &Request) -> Result<Vec<Expr>, Error> {
+    let mut pins = Vec::with_capacity(2 * request.settings.len());
     for (name, value) in &request.settings {
         for read in [
             format!("current_setting({}, true)", quote_literal(name)),
@@ -652,20 +761,52 @@ pub(crate) fn truth<DB: DatabaseLike>(
             pins.push(parse(&format!("{read} = {}", quote_literal(value)))?);
         }
     }
-    let mut assumptions: Vec<Assumption<'_, DB>> = pins
-        .iter()
-        .map(|pin| Assumption::Expression {
-            expression: pin,
-            outcomes: Outcomes::TRUE,
-        })
-        .collect();
-    assumptions.push(Assumption::Deployment(deployment));
-    Ok(table.truth_under(
-        database,
-        &expression,
-        IdentifierCase::AsWritten,
-        &assumptions,
-    )?)
+    Ok(pins)
+}
+
+/// The stored names of the columns of `table` that `expression` names,
+/// absent where it may read the whole row, naming the table itself or a
+/// wildcard.
+fn read_columns<DB: DatabaseLike>(
+    table: &DB::Table,
+    expression: &Expr,
+) -> Option<BTreeSet<String>> {
+    let whole = table.stored_table_name();
+    let mut read = BTreeSet::new();
+    let flow = walk_expressions(expression, |node| {
+        let named = match node {
+            Expr::Identifier(name) => Some(name),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => return ControlFlow::Break(()),
+            Expr::Function(call) if passes_wildcard(call) => return ControlFlow::Break(()),
+            _ => None,
+        };
+        if let Some(name) = named {
+            let name = stored_identifier(&name.value, name.quote_style.is_some());
+            if name == whole {
+                return ControlFlow::Break(());
+            }
+            read.insert(name.into_owned());
+        }
+        ControlFlow::Continue(())
+    });
+    flow.is_continue().then_some(read)
+}
+
+/// Whether `call` passes `*` or `name.*` as an argument.
+fn passes_wildcard(call: &Function) -> bool {
+    let FunctionArguments::List(list) = &call.args else {
+        return false;
+    };
+    list.args.iter().any(|argument| {
+        let (FunctionArg::Named { arg, .. }
+        | FunctionArg::ExprNamed { arg, .. }
+        | FunctionArg::Unnamed(arg)) = argument;
+        matches!(
+            arg,
+            FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_)
+        )
+    })
 }
 
 /// Whether `expression` reads the role the session acts as.
@@ -1181,6 +1322,14 @@ mod tests {
         };
         assert_eq!(answer("alice"), Answer::Allowed);
         assert_eq!(answer("bob"), Answer::Filtered);
+    }
+
+    #[test]
+    fn a_gate_reads_the_row_however_it_names_its_columns() {
+        let grant = "GRANT SELECT ON docs TO app;";
+        let answer = |policy| planned(grant, policy, "app", None);
+        assert_eq!(answer("OWNER = 'alice'"), Answer::Allowed);
+        assert_eq!(answer("docs.owner = 'alice' AND id = 'a'"), Answer::Allowed);
     }
 
     #[test]
