@@ -408,6 +408,15 @@ impl<'s> Swept<'s> {
             diesel::select(sql::set_config(name, value, true)).get_result::<String>(connection)?;
         }
         for (relation, determined) in determined {
+            let judge = match determined.judge.request(request) {
+                Ok(judge) => judge,
+                Err(error) => {
+                    self.found
+                        .unjudged
+                        .insert(relation.clone(), error.to_string());
+                    continue;
+                }
+            };
             let read = &self.columns[relation];
             let seen = guarded(connection, |session| visible(session, relation, read))?;
             for held in &self.rows[relation] {
@@ -416,7 +425,7 @@ impl<'s> Swept<'s> {
                     Ok(_) => Answer::Filtered,
                     Err(_) => alone(connection, relation, &held.ctid)?,
                 };
-                let local = match determined.judge.answer(request, Some(&held.image), None) {
+                let local = match judge.answer(Some(&held.image), None) {
                     Ok(local) => local,
                     Err(error) => {
                         self.found
@@ -458,9 +467,7 @@ impl<'s> Swept<'s> {
                 }
                 if local == Answer::Undecided {
                     *found.undecided.entry(relation.clone()).or_default() += 1;
-                    let parts = determined
-                        .judge
-                        .unsettled(request, Some(&held.image), None)?;
+                    let parts = judge.unsettled(Some(&held.image), None)?;
                     let census = found.unsettled.entry(relation.clone()).or_default();
                     for part in parts {
                         *census.entry(part).or_default() += 1;
