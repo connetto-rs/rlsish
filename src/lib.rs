@@ -24,7 +24,7 @@ pub mod forms {}
 pub use absent::absent_caller;
 pub use error::Error;
 pub use image::Image;
-pub use judge::{Answer, Judge, Statement, judge};
+pub use judge::{Answer, Judge, RequestJudge, Statement, judge};
 pub use reads::{Read, Reads, Settings, Term, reads, term};
 pub use request::Request;
 pub use residual::{Combination, Residual, ResidualGate, residual};

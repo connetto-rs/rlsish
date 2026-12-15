@@ -138,12 +138,14 @@ impl Answer {
 
 /// What `statement` on `table` does when `request` runs it, on one row.
 ///
-/// Prepares a [`Judge`] and answers once, so a caller judging many rows or
-/// requests of one role prepares the [`Judge`] itself.
+/// Prepares a [`Judge`] and asks it once, so a caller judging many requests
+/// of one role prepares the [`Judge`] itself, and a caller judging many rows
+/// for one request prepares its [`Judge::request`].
 ///
 /// # Errors
 ///
-/// Returns an [`Error`] where [`Judge::new`] or [`Judge::answer`] does.
+/// Returns an [`Error`] where [`Judge::new`], [`Judge::request`] or
+/// [`RequestJudge::answer`] does.
 pub fn judge<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
@@ -154,7 +156,8 @@ pub fn judge<DB: DatabaseLike>(
     resulting: Option<&Image>,
 ) -> Result<Answer, Error> {
     Judge::new(database, deployment, table, statement, &request.role)?
-        .answer(request, existing, resulting)
+        .request(request)?
+        .answer(existing, resulting)
 }
 
 /// What `statement` on one table does to a row when one role runs it, read
@@ -239,155 +242,40 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
         })
     }
 
-    /// What the statement does to one row when `request` runs it.
-    ///
-    /// `existing` is the row before the statement, which reads, updates and
-    /// deletes judge, and `resulting` the row it writes, which inserts and
-    /// updates judge. PostgreSQL's steps settle in its order, recursive
-    /// policies before the values its planner computes and both before
-    /// privileges. A policy settles when the row and the request alone fix
-    /// its value, its subqueries and the helpers the evaluator does not see
-    /// through leaving it [`Answer::Undecided`], as does a value the planner
-    /// computes that may raise.
+    /// The judge asked by `request`, which settles once what does not depend
+    /// on the row. PostgreSQL's steps settle in its order, recursive policies
+    /// before the values its planner computes and both before privileges, so
+    /// a value the planner computes that may raise leaves every row
+    /// [`Answer::Undecided`].
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] when the schema cannot answer, `request` acts as
-    /// another role than the judge was prepared for, or a gate reads a row
-    /// version not supplied.
-    pub fn answer(
-        &self,
-        request: &Request,
-        existing: Option<&Image>,
-        resulting: Option<&Image>,
-    ) -> Result<Answer, Error> {
+    /// Returns [`Error::UnpreparedRole`] when `request` acts as another role
+    /// than the judge was prepared for.
+    pub fn request<'j>(&'j self, request: &'j Request) -> Result<RequestJudge<'j, 'db, DB>, Error> {
         if request.role != self.role {
             return Err(Error::UnpreparedRole {
                 prepared: self.role.clone(),
                 requested: request.role.clone(),
             });
         }
-        let (planned, privileged, gates) = match &self.prepared {
-            Prepared::Settled(answer) => return Ok(answer.clone()),
+        let asked = match &self.prepared {
+            Prepared::Settled(answer) => Asked::Settled(answer),
+            Prepared::Gated { planned, .. }
+                if self.planning_may_raise(planned.as_deref(), request) =>
+            {
+                Asked::PlanningMayRaise
+            }
             Prepared::Gated {
-                planned,
-                privileged,
-                gates,
-            } => (planned, *privileged, gates),
+                privileged: false, ..
+            } => Asked::Unprivileged,
+            Prepared::Gated { gates, .. } => Asked::Gated(gates),
         };
-        if self.planning_may_raise(planned.as_deref(), request) {
-            return Ok(Answer::Undecided);
-        }
-        if !privileged {
-            return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into()));
-        }
-        for failure in [GateFailure::Filter, GateFailure::Raise] {
-            let truths = self.truths(gates, failure, request, existing, resulting)?;
-            let calm = truths
-                .iter()
-                .all(|(_, truth)| truth.raising == Raising::Never);
-            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
-                return Ok(match failure {
-                    GateFailure::Filter => Answer::Filtered,
-                    GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
-                });
-            }
-            if !calm
-                || truths
-                    .iter()
-                    .any(|(_, truth)| truth.outcomes != Outcomes::TRUE)
-            {
-                return Ok(Answer::Undecided);
-            }
-        }
-        Ok(Answer::Allowed)
-    }
-
-    /// The parts of the statement that leave [`Judge::answer`] undecided for
-    /// `request` on these rows, each spelled after why. A value the planner
-    /// computes that may raise is `planned`, and otherwise each leaf under
-    /// `AND`, `OR` and `NOT` of the gates that leave the answer open is
-    /// `raising` where it raises on the row or may raise where its value
-    /// cannot change whether the gate passes, and `open` where it may both
-    /// pass and fail the gate. An answer that settles has none.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] where [`Judge::answer`] does.
-    #[cfg(any(test, feature = "parity"))]
-    pub(crate) fn unsettled(
-        &self,
-        request: &Request,
-        existing: Option<&Image>,
-        resulting: Option<&Image>,
-    ) -> Result<Vec<String>, Error> {
-        let Prepared::Gated {
-            planned,
-            privileged,
-            gates,
-        } = &self.prepared
-        else {
-            return Ok(Vec::new());
-        };
-        let Some(planned) = planned else {
-            return Ok(alloc::vec!["planned values unlisted".into()]);
-        };
-        let raising: Vec<String> = planned
-            .iter()
-            .filter(|value| may_raise(self.database, self.deployment, self.table, value, request))
-            .map(|value| format!("planned {value}"))
-            .collect();
-        if !raising.is_empty() || !privileged {
-            return Ok(raising);
-        }
-        for failure in [GateFailure::Filter, GateFailure::Raise] {
-            let truths = self.truths(gates, failure, request, existing, resulting)?;
-            let calm = truths
-                .iter()
-                .all(|(_, truth)| truth.raising == Raising::Never);
-            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
-                return Ok(Vec::new());
-            }
-            if calm
-                && truths
-                    .iter()
-                    .all(|(_, truth)| truth.outcomes == Outcomes::TRUE)
-            {
-                continue;
-            }
-            let mut unsettled = Vec::new();
-            for (gate, whole) in &truths {
-                if whole.raising == Raising::Never && whole.outcomes == Outcomes::TRUE {
-                    continue;
-                }
-                let image = Self::image(gate, existing, resulting)?;
-                for (leaf, negated) in leaves(&gate.predicate, false) {
-                    let part = truth(
-                        self.database,
-                        self.deployment,
-                        self.table,
-                        leaf.clone(),
-                        request,
-                        image,
-                    )?;
-                    let outcomes = part.outcomes;
-                    let (passes, fails) = if negated {
-                        (outcomes.falsity, outcomes.truth || outcomes.null)
-                    } else {
-                        (outcomes.truth, outcomes.falsity || outcomes.null)
-                    };
-                    if part.raising == Raising::Always
-                        || part.raising == Raising::Sometimes && !(passes && fails)
-                    {
-                        unsettled.push(format!("raising {leaf}"));
-                    } else if passes && fails {
-                        unsettled.push(format!("open {leaf}"));
-                    }
-                }
-            }
-            return Ok(unsettled);
-        }
-        Ok(Vec::new())
+        Ok(RequestJudge {
+            judge: self,
+            request,
+            asked,
+        })
     }
 
     /// What each gate of `gates` that fails as `failure` can evaluate to on
@@ -410,25 +298,11 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                     self.table,
                     gate.predicate.clone(),
                     request,
-                    Self::image(gate, existing, resulting)?,
+                    image(gate, existing, resulting)?,
                 )?;
                 Ok((gate, truth))
             })
             .collect()
-    }
-
-    /// The row version `gate` reads.
-    fn image<'i>(
-        gate: &Gate,
-        existing: Option<&'i Image>,
-        resulting: Option<&'i Image>,
-    ) -> Result<&'i Image, Error> {
-        match gate.row {
-            RowVersion::Existing => existing.ok_or(Error::MissingImage("existing")),
-            RowVersion::Inserted | RowVersion::Updated => {
-                resulting.ok_or(Error::MissingImage("resulting"))
-            }
-        }
     }
 
     /// Whether a value of `planned`, which PostgreSQL's planner computes,
@@ -440,6 +314,182 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                 .iter()
                 .any(|value| may_raise(self.database, self.deployment, self.table, value, request))
         })
+    }
+}
+
+/// What a [`Judge`] answers for one request, on each row it is handed.
+pub struct RequestJudge<'j, 'db, DB: DatabaseLike> {
+    judge: &'j Judge<'db, DB>,
+    request: &'j Request,
+    asked: Asked<'j>,
+}
+
+/// What a request settles before any row.
+enum Asked<'j> {
+    /// The same answer for every row and request.
+    Settled(&'j Answer),
+    /// A value the planner computes may raise, so PostgreSQL answers.
+    PlanningMayRaise,
+    /// The role lacks a privilege the statement needs.
+    Unprivileged,
+    /// Gates to evaluate on each row.
+    Gated(&'j [Gate]),
+}
+
+impl<DB: DatabaseLike> RequestJudge<'_, '_, DB> {
+    /// What the statement does to one row.
+    ///
+    /// `existing` is the row before the statement, which reads, updates and
+    /// deletes judge, and `resulting` the row it writes, which inserts and
+    /// updates judge. A policy settles when the row and the request alone fix
+    /// its value, its subqueries and the helpers the evaluator does not see
+    /// through leaving it [`Answer::Undecided`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the schema cannot answer or a gate reads a
+    /// row version not supplied.
+    pub fn answer(
+        &self,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<Answer, Error> {
+        let gates = match &self.asked {
+            Asked::Settled(answer) => return Ok((*answer).clone()),
+            Asked::PlanningMayRaise => return Ok(Answer::Undecided),
+            Asked::Unprivileged => return Ok(Answer::Raised(INSUFFICIENT_PRIVILEGE.into())),
+            Asked::Gated(gates) => gates,
+        };
+        for failure in [GateFailure::Filter, GateFailure::Raise] {
+            let truths = self
+                .judge
+                .truths(gates, failure, self.request, existing, resulting)?;
+            let calm = truths
+                .iter()
+                .all(|(_, truth)| truth.raising == Raising::Never);
+            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
+                return Ok(match failure {
+                    GateFailure::Filter => Answer::Filtered,
+                    GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+                });
+            }
+            if !calm
+                || truths
+                    .iter()
+                    .any(|(_, truth)| truth.outcomes != Outcomes::TRUE)
+            {
+                return Ok(Answer::Undecided);
+            }
+        }
+        Ok(Answer::Allowed)
+    }
+
+    /// The parts of the statement that leave [`RequestJudge::answer`]
+    /// undecided on these rows, each spelled after why. A value the planner
+    /// computes that may raise is `planned`, and otherwise each leaf under
+    /// `AND`, `OR` and `NOT` of the gates that leave the answer open is
+    /// `raising` where it raises on the row or may raise where its value
+    /// cannot change whether the gate passes, and `open` where it may both
+    /// pass and fail the gate. An answer that settles has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] where [`RequestJudge::answer`] does.
+    #[cfg(any(test, feature = "parity"))]
+    pub(crate) fn unsettled(
+        &self,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<Vec<String>, Error> {
+        let judge = self.judge;
+        let gates = match &self.asked {
+            Asked::Settled(_) | Asked::Unprivileged => return Ok(Vec::new()),
+            Asked::PlanningMayRaise => {
+                let Prepared::Gated {
+                    planned: Some(planned),
+                    ..
+                } = &judge.prepared
+                else {
+                    return Ok(alloc::vec!["planned values unlisted".into()]);
+                };
+                return Ok(planned
+                    .iter()
+                    .filter(|value| {
+                        may_raise(
+                            judge.database,
+                            judge.deployment,
+                            judge.table,
+                            value,
+                            self.request,
+                        )
+                    })
+                    .map(|value| format!("planned {value}"))
+                    .collect());
+            }
+            Asked::Gated(gates) => gates,
+        };
+        for failure in [GateFailure::Filter, GateFailure::Raise] {
+            let truths = judge.truths(gates, failure, self.request, existing, resulting)?;
+            let calm = truths
+                .iter()
+                .all(|(_, truth)| truth.raising == Raising::Never);
+            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
+                return Ok(Vec::new());
+            }
+            if calm
+                && truths
+                    .iter()
+                    .all(|(_, truth)| truth.outcomes == Outcomes::TRUE)
+            {
+                continue;
+            }
+            let mut unsettled = Vec::new();
+            for (gate, whole) in &truths {
+                if whole.raising == Raising::Never && whole.outcomes == Outcomes::TRUE {
+                    continue;
+                }
+                let image = image(gate, existing, resulting)?;
+                for (leaf, negated) in leaves(&gate.predicate, false) {
+                    let part = truth(
+                        judge.database,
+                        judge.deployment,
+                        judge.table,
+                        leaf.clone(),
+                        self.request,
+                        image,
+                    )?;
+                    let outcomes = part.outcomes;
+                    let (passes, fails) = if negated {
+                        (outcomes.falsity, outcomes.truth || outcomes.null)
+                    } else {
+                        (outcomes.truth, outcomes.falsity || outcomes.null)
+                    };
+                    if part.raising == Raising::Always
+                        || part.raising == Raising::Sometimes && !(passes && fails)
+                    {
+                        unsettled.push(format!("raising {leaf}"));
+                    } else if passes && fails {
+                        unsettled.push(format!("open {leaf}"));
+                    }
+                }
+            }
+            return Ok(unsettled);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// The row version `gate` reads.
+fn image<'i>(
+    gate: &Gate,
+    existing: Option<&'i Image>,
+    resulting: Option<&'i Image>,
+) -> Result<&'i Image, Error> {
+    match gate.row {
+        RowVersion::Existing => existing.ok_or(Error::MissingImage("existing")),
+        RowVersion::Inserted | RowVersion::Updated => {
+            resulting.ok_or(Error::MissingImage("resulting"))
+        }
     }
 }
 
@@ -908,7 +958,9 @@ mod tests {
     fn planned(grant: &str, policy: &str, role: &str, value: Option<&str>) -> Answer {
         read_docs(grant, policy, role, value, |judge, request, row| {
             judge
-                .answer(request, Some(row), None)
+                .request(request)
+                .expect("the role is prepared")
+                .answer(Some(row), None)
                 .expect("the row is judged")
         })
     }
@@ -923,7 +975,9 @@ mod tests {
                 value,
                 |judge, request, row| {
                     judge
-                        .unsettled(request, Some(row), None)
+                        .request(request)
+                        .expect("the role is prepared")
+                        .unsettled(Some(row), None)
                         .expect("the row is judged")
                 },
             )
@@ -1051,8 +1105,11 @@ mod tests {
             role: role.into(),
             settings: BTreeMap::new(),
         };
-        let answer =
-            |role: &str, owner: &str| judge.answer(&acting(role), Some(&owned(owner)), None);
+        let answer = |role: &str, owner: &str| {
+            judge
+                .request(&acting(role))?
+                .answer(Some(&owned(owner)), None)
+        };
         assert_eq!(answer("app", "app").expect("judged"), Answer::Allowed);
         assert_eq!(answer("app", "auditor").expect("judged"), Answer::Filtered);
         assert!(matches!(
@@ -1117,7 +1174,9 @@ mod tests {
                 ]),
             };
             judge
-                .answer(&request, Some(&row), None)
+                .request(&request)
+                .expect("the role is prepared")
+                .answer(Some(&row), None)
                 .expect("the row is judged")
         };
         assert_eq!(answer("alice"), Answer::Allowed);
@@ -1171,7 +1230,9 @@ mod tests {
                     settings: BTreeMap::from([("app.user_id".into(), user.into())]),
                 };
                 judge
-                    .answer(&request, Some(&row), None)
+                    .request(&request)
+                    .expect("the role is prepared")
+                    .answer(Some(&row), None)
                     .expect("the row is judged")
             };
             assert_eq!(answer("alice"), Answer::Allowed, "{policy}");
