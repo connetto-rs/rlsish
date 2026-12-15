@@ -689,7 +689,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#b89170ddff8ba69aa09a7e52d0848c1d97560414"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c97ac15e52d210396ed0208ae5e6f2c2f5196e56"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -703,6 +703,7 @@ dependencies = [
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
  "sqlparser-plpgsql-dataflow",
+ "sqlparser-walk",
  "sqlstate",
  "stacker",
  "thiserror",
@@ -714,9 +715,10 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#a409fab55adcd8f3ba37889a1c0507a6ef88ad58"
 dependencies = [
  "jiff",
+ "sqlstate",
  "thiserror",
 ]
 
@@ -746,13 +748,14 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#42c6225e08b4e7afe400c3baf7a688b1aaa835fa"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e0a95f282acef2c2464eebf69079e8cb63567505"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
  "sql-values",
  "sqlparser",
+ "sqlparser-walk",
 ]
 
 [[package]]
@@ -768,13 +771,22 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9913b87e00906be8f52e3e0b334dd4dd2d0d902d"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#18cc9712c06236be63cf6b248bdba9430110b4b8"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
+ "sqlparser-walk",
  "sqlstate",
  "thiserror",
+]
+
+[[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
 ]
 
 [[package]]
