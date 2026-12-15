@@ -20,6 +20,20 @@ pub enum Error {
     /// The image carries no value for a column of the table.
     #[error("the image carries no value for column `{0}`")]
     MissingColumn(String),
+    /// A carried value cannot be parsed as its column's type.
+    #[error("cannot parse column `{column}` ({message})")]
+    ColumnParse {
+        /// The column carrying the value.
+        column: String,
+        /// The parser's error.
+        message: String,
+    },
+    /// A row could not supply a carried cell.
+    #[error("cannot read row ({0})")]
+    Row(String),
+    /// The predicate VM could not evaluate a gate.
+    #[error("cannot evaluate gate ({0})")]
+    Vm(String),
     /// A gate reads a row version the caller did not supply.
     #[error("the statement needs the {0} row")]
     MissingImage(&'static str),

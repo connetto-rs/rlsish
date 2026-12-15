@@ -79,6 +79,10 @@ pub struct Sweep {
     pub compared: usize,
     /// How many of them rlsish settled without PostgreSQL.
     pub settled: usize,
+    /// Compiled gate evaluations checked against the engine.
+    pub compiled: usize,
+    /// Gate evaluations using the engine fallback.
+    pub fallback: usize,
     /// How many answers rlsish left to PostgreSQL, per table.
     pub undecided: BTreeMap<String, usize>,
     /// How many of those answers each part left unsettled, per table, a
@@ -420,12 +424,15 @@ impl<'s> Swept<'s> {
             let read = &self.columns[relation];
             let seen = guarded(connection, |session| visible(session, relation, read))?;
             for held in &self.rows[relation] {
+                let (compiled, fallback) = judge.check_compiled(Some(&held.image), None)?;
+                self.found.compiled += compiled;
+                self.found.fallback += fallback;
                 let postgres = match &seen {
                     Ok(seen) if seen.contains(&held.row) => Answer::Allowed,
                     Ok(_) => Answer::Filtered,
                     Err(_) => alone(connection, relation, &held.ctid)?,
                 };
-                let local = match judge.answer(Some(&held.image), None) {
+                let local = match judge.answer(Some(&determined.judge.image(&held.image)), None) {
                     Ok(local) => local,
                     Err(error) => {
                         self.found

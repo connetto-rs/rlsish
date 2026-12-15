@@ -23,7 +23,7 @@ pub mod forms {}
 
 pub use absent::absent_caller;
 pub use error::Error;
-pub use image::Image;
+pub use image::{Image, ImageRow, Row};
 pub use judge::{Answer, Judge, RequestJudge, Statement, judge};
 pub use reads::{Read, Reads, Settings, Term, reads, term};
 pub use request::Request;

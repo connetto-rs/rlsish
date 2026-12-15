@@ -114,10 +114,11 @@ impl Drop for Database {
 
 #[test]
 #[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
-fn every_fixture_agrees_with_postgres() {
+fn every_fixture_compiled_gates_agree_with_engine_and_postgres() {
     let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let mut failures = Vec::new();
     let (mut probes, mut settled, mut compared) = (0, 0, 0);
+    let (mut compiled, mut fallback) = (0, 0);
     for fixture in fixtures() {
         let fixture = fixture.expect("the embedded fixture loads");
         let case = &fixture.case;
@@ -132,9 +133,11 @@ fn every_fixture_agrees_with_postgres() {
             fixture.recorded.answer.iter().map(Probe::from),
             &mut database.connection,
         )
-        .expect("replaying the case");
+        .unwrap_or_else(|error| panic!("{} {error}", case.name));
         probes += replay.answers.len();
         settled += replay.settled;
+        compiled += replay.compiled;
+        fallback += replay.fallback;
         failures.extend(
             fixture
                 .judge(Engine::Rlsish, replay.refusal.as_deref(), &replay.answers)
@@ -186,8 +189,10 @@ fn every_fixture_agrees_with_postgres() {
         }));
     }
     println!(
-        "{probes} probes, {settled} settled without PostgreSQL, {compared} set answers compared"
+        "{probes} probes, {settled} settled without PostgreSQL, {compared} set answers compared, {compiled} compiled gate evaluations checked, {fallback} fallback gate evaluations"
     );
+    assert!(compiled > 0, "fixtures checked no compiled gates");
+    assert!(fallback > 0, "fixtures exercised no fallback gates");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -229,7 +234,7 @@ fn flips_refuses_what_replay_refuses() {
 
 #[test]
 #[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
-fn every_corpus_agrees_with_postgres() {
+fn every_corpus_compiled_gates_agree_with_engine_and_postgres() {
     let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let corpora = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpora");
     let chosen = std::env::var("RLSISH_CORPUS").unwrap_or_default();
@@ -247,6 +252,7 @@ fn every_corpus_agrees_with_postgres() {
     );
     let mut failures = Vec::new();
     let mut report = String::new();
+    let (mut compiled, mut fallback) = (0, 0);
     for directory in directories {
         let label = directory
             .file_name()
@@ -266,6 +272,13 @@ fn every_corpus_agrees_with_postgres() {
         let address = database.address.clone();
         let found = sweep(&swept, &mut database.connection, || session(&address))
             .unwrap_or_else(|error| panic!("{label}: {error}"));
+        compiled += found.compiled;
+        fallback += found.fallback;
+        let _ = writeln!(
+            report,
+            "{label} compiled gate evaluations checked {}, fallback gate evaluations {}",
+            found.compiled, found.fallback
+        );
         let _ = writeln!(
             report,
             "{label}: {} rows inserted, {} tables empty, {} requests, {} answers compared, {} settled, {} wrong",
@@ -303,5 +316,11 @@ fn every_corpus_agrees_with_postgres() {
         }));
     }
     println!("{report}");
+    println!("{compiled} compiled gate evaluations checked, {fallback} fallback gate evaluations");
+    assert!(compiled + fallback > 0, "corpora exercised no gates");
+    if chosen.is_empty() {
+        assert!(compiled > 0, "corpora checked no compiled gates");
+        assert!(fallback > 0, "corpora exercised no fallback gates");
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
