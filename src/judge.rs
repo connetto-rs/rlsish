@@ -6,7 +6,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{fmt::Display, ops::ControlFlow};
+use core::{cell::RefCell, fmt::Display, ops::ControlFlow};
 
 use sql_predicate_vm::{
     Compiled, Possible, Tri, Vm, VmError, backend::Postgres, catalog::column_scalar_family,
@@ -325,6 +325,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             #[cfg(any(test, feature = "parity"))]
             request,
             asked,
+            vm: RefCell::new(Vm::new()),
         })
     }
 
@@ -435,6 +436,8 @@ pub struct RequestJudge<'j, 'db, DB: DatabaseLike> {
     #[cfg(any(test, feature = "parity"))]
     request: &'j Request,
     asked: Asked<'j>,
+    /// The VM every row reuses, so answering a row allocates nothing.
+    vm: RefCell<Vm<Postgres>>,
 }
 
 /// What a request settles before any row.
@@ -492,7 +495,13 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
             Asked::Gated(gated) => gated,
         };
         let memo = TruthMemo::new();
-        let mut vm = Vm::<Postgres>::new();
+        // A `Row::cell` answering on this judge again finds the VM held and takes a fresh one.
+        let mut fresh = None;
+        let mut held = self.vm.try_borrow_mut().ok();
+        let vm = match &mut held {
+            Some(held) => &mut **held,
+            None => fresh.insert(Vm::new()),
+        };
         for failure in [GateFailure::Filter, GateFailure::Raise] {
             let mut calm = true;
             let mut rejected = false;
@@ -504,7 +513,7 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
                 .filter(|(_, gate)| gate.failure == failure)
             {
                 let row = image(gate, existing, resulting)?;
-                let truth = self.gate_truth(gated, index, row, &memo, &mut vm)?;
+                let truth = self.gate_truth(gated, index, row, &memo, vm)?;
                 calm &= truth.raising == Raising::Never;
                 rejected |= !truth.outcomes.truth;
                 open |= truth.outcomes != Outcomes::TRUE;
