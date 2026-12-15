@@ -1,0 +1,658 @@
+:root {
+    --rls-bg: #ffffff;
+    --rls-ink: #0a0a0a;
+    --rls-muted: rgba(10, 10, 10, 0.55);
+    --rls-line: rgba(10, 10, 10, 0.16);
+    --rls-panel: rgba(255, 255, 255, 0.92);
+    --rls-glass: rgba(255, 255, 255, 0.55);
+    --rls-hover: rgba(10, 10, 10, 0.06);
+    --rls-accent: #2563eb;
+    --rls-ok: #15803d;
+    --rls-warn: #b45309;
+    --rls-err: #b91c1c;
+    --rls-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --rls-bg: #0a0a0a;
+        --rls-ink: #f4f4f4;
+        --rls-muted: rgba(244, 244, 244, 0.6);
+        --rls-line: rgba(244, 244, 244, 0.2);
+        --rls-panel: rgba(18, 18, 18, 0.92);
+        --rls-glass: rgba(22, 22, 22, 0.5);
+        --rls-hover: rgba(244, 244, 244, 0.08);
+        --rls-accent: #60a5fa;
+        --rls-ok: #4ade80;
+        --rls-warn: #fbbf24;
+        --rls-err: #f87171;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: var(--rls-bg);
+    color: var(--rls-ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+main.app {
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+}
+
+code {
+    font-family: var(--rls-mono);
+}
+
+.topbar {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    min-width: 0;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--rls-line);
+}
+
+.brand {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+}
+
+.brand h1 {
+    margin: 0;
+    font-size: 1.7rem;
+    letter-spacing: -0.01em;
+}
+
+.mascot {
+    display: inline-flex;
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.mascot svg {
+    height: 42px;
+    width: auto;
+    overflow: visible;
+    fill: currentColor;
+}
+
+/* The leap's camera follows the elephant, so the jar leaves the frame. */
+.mascot svg.mascot-window {
+    overflow: hidden;
+}
+
+.mascot-clip g {
+    visibility: hidden;
+    animation: mascot-frame 90ms linear;
+}
+
+.mascot-clip g:last-child {
+    animation-fill-mode: forwards;
+}
+
+@keyframes mascot-frame {
+    from,
+    to {
+        visibility: visible;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mascot-clip g {
+        animation: none;
+    }
+
+    .mascot-clip g:first-child {
+        visibility: visible;
+    }
+}
+
+.topbar .tagline {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    color: var(--rls-muted);
+    font-size: 0.95rem;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.topbar .tagline a {
+    color: var(--rls-accent);
+    text-decoration: none;
+    border-bottom: 1px solid transparent;
+}
+
+.topbar .tagline a:hover,
+.topbar .tagline a:focus {
+    border-bottom-color: currentColor;
+}
+
+@media (max-width: 700px) {
+    .topbar {
+        flex-wrap: wrap;
+        gap: 6px 18px;
+    }
+
+    .topbar .tagline {
+        order: 1;
+        flex-basis: 100%;
+        white-space: normal;
+    }
+}
+
+.topbar-actions,
+.actions {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+}
+
+.icon-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--rls-ink);
+    text-decoration: none;
+    cursor: pointer;
+    opacity: 0.75;
+    transition:
+        opacity 0.15s ease,
+        color 0.15s ease,
+        transform 0.15s ease;
+}
+
+.icon-link:hover,
+.icon-link:focus-visible {
+    opacity: 1;
+}
+
+.icon-link:disabled {
+    opacity: 0.3;
+    cursor: default;
+}
+
+.icon-link.copied {
+    color: var(--rls-ok);
+    opacity: 1;
+}
+
+.heartbtn:hover {
+    color: #e2264d;
+    opacity: 1;
+}
+
+/* Hidden while closed, so its controls leave the tab order. */
+.sidebar {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    width: min(26rem, 92vw);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 18px 20px;
+    overflow-y: auto;
+    background: var(--rls-bg);
+    border-left: 1px solid var(--rls-line);
+    transform: translateX(100%);
+    visibility: hidden;
+    transition:
+        transform 0.22s ease,
+        visibility 0s linear 0.22s;
+}
+
+.sidebar.open {
+    transform: translateX(0);
+    visibility: visible;
+    transition: transform 0.22s ease;
+}
+
+.sidebar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.sidebar-head h2 {
+    margin: 0;
+    font-size: 1.1rem;
+}
+
+.backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sidebar,
+    .sidebar.open {
+        transition: none;
+    }
+}
+
+.setting {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    color: var(--rls-muted);
+    font-size: 0.85rem;
+}
+
+.choice-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    color: var(--rls-ink);
+    font-weight: 600;
+}
+
+.setting input[type="text"] {
+    width: 100%;
+    font: inherit;
+    font-family: var(--rls-mono);
+    color: var(--rls-ink);
+    background: var(--rls-panel);
+    border: 1px solid var(--rls-line);
+    border-radius: 8px;
+    padding: 5px 10px;
+}
+
+.setting .dxc-editor.editor {
+    max-height: 16rem;
+}
+
+.field-label {
+    display: block;
+    font-size: 0.8rem;
+    color: var(--rls-muted);
+    margin-bottom: 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.field-help {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--rls-muted);
+    text-align: justify;
+    hyphens: auto;
+    overflow-wrap: anywhere;
+}
+
+.workspace {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(320px, 1fr) auto minmax(0, 1fr);
+}
+
+.workspace.sql-hidden {
+    grid-template-columns: auto minmax(0, 1fr);
+}
+
+.workspace.sql-hidden .pane.input {
+    display: none;
+}
+
+.divider {
+    width: 14px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--rls-muted);
+    background: transparent;
+    border: 0;
+    border-inline: 1px solid var(--rls-line);
+    cursor: pointer;
+}
+
+.workspace.sql-hidden .divider {
+    border-left: 0;
+}
+
+.divider:hover,
+.divider:focus-visible {
+    color: var(--rls-ink);
+    background: var(--rls-hover);
+}
+
+@media (max-width: 960px) {
+    main.app {
+        height: auto;
+        min-height: 100vh;
+    }
+
+    .workspace,
+    .workspace.sql-hidden {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .divider {
+        display: none;
+    }
+
+    .workspace.sql-hidden .pane.input {
+        display: flex;
+    }
+
+    .pane {
+        height: 70vh;
+    }
+
+    .pane.input {
+        border-bottom: 1px solid var(--rls-line);
+    }
+}
+
+.pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    animation: fade-in 0.4s ease-out backwards;
+}
+
+@keyframes fade-in {
+    from {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .pane {
+        animation: none;
+    }
+}
+
+.pane > .pane-section,
+.pane > .parse-error {
+    margin: 8px 12px;
+}
+
+.editor-box {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+}
+
+.pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--rls-line);
+    border-radius: 999px;
+    padding: 0.3rem 0.7rem;
+    font: inherit;
+    font-size: 0.85rem;
+    background: transparent;
+    color: var(--rls-ink);
+    cursor: pointer;
+}
+
+.pill:hover {
+    background: var(--rls-hover);
+}
+
+.pill.active {
+    background: var(--rls-ink);
+    color: var(--rls-bg);
+    border-color: var(--rls-ink);
+}
+
+.parse-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--rls-err);
+    border-radius: 8px;
+    color: var(--rls-err);
+    background: color-mix(in srgb, var(--rls-err) 10%, transparent);
+    font-family: var(--rls-mono);
+    font-size: 0.83rem;
+    white-space: pre-wrap;
+}
+
+.output-empty {
+    padding: 24px;
+    text-align: center;
+    color: var(--rls-muted);
+}
+
+.pane-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.pane.output {
+    overflow-y: auto;
+    padding: 12px;
+    gap: 12px;
+}
+
+.request-field,
+.column-field {
+    display: grid;
+    grid-template-columns: minmax(8rem, auto) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.85rem;
+}
+
+.request-field select,
+.request-field input[type="text"],
+.column-field input[type="text"] {
+    min-width: 0;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid var(--rls-line);
+    border-radius: 6px;
+    font: inherit;
+    font-family: var(--rls-mono);
+    background: var(--rls-panel);
+    color: var(--rls-ink);
+}
+
+.request-field select {
+    grid-column: span 2;
+}
+
+input[type="text"]:disabled {
+    color: var(--rls-muted);
+    font-style: italic;
+}
+
+.unset-toggle,
+.row-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--rls-muted);
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.table-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--rls-line);
+    border-radius: 10px;
+    background: var(--rls-glass);
+}
+
+.table-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 1.05rem;
+}
+
+.row-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.row-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.statement {
+    border-top: 1px solid var(--rls-line);
+    padding-top: 8px;
+}
+
+.statement > summary {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+}
+
+.statement[open] > summary {
+    margin-bottom: 8px;
+}
+
+.statement-kind {
+    min-width: 4.5rem;
+    font-family: var(--rls-mono);
+    font-weight: 600;
+}
+
+.answer {
+    padding: 0.1rem 0.6rem;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    font-size: 0.8rem;
+}
+
+.answer.allowed {
+    color: var(--rls-ok);
+}
+
+.answer.filtered,
+.answer.undecided {
+    color: var(--rls-warn);
+}
+
+.answer.raised {
+    color: var(--rls-err);
+}
+
+.answer.none {
+    color: var(--rls-muted);
+}
+
+.residual,
+.gate {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.gate {
+    padding-left: 10px;
+    border-left: 2px solid var(--rls-line);
+}
+
+.clause {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.clause-number {
+    min-width: 1.4rem;
+    color: var(--rls-muted);
+    font-family: var(--rls-mono);
+    font-size: 0.8rem;
+    text-align: right;
+}
+
+.sql {
+    min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+    font-size: 0.83rem;
+}
+
+.refusal {
+    margin: 0;
+    color: var(--rls-err);
+    font-family: var(--rls-mono);
+    font-size: 0.83rem;
+    white-space: pre-wrap;
+}
+
+/* dioxus-code-editor sets caret-color: transparent on its input layer. */
+.dxc-editor-input {
+    caret-color: var(--rls-ink) !important;
+}
+
+.dxc-editor.editor {
+    border: 1px solid var(--rls-line);
+    border-radius: 8px;
+    --dxc-light-background: var(--rls-panel);
+    --dxc-dark-background: var(--rls-panel);
+    --dxc-editor-focus-ring: none;
+    --dxc-editor-font-size: 13px;
+    --dxc-editor-line-height: 20px;
+    overflow: auto;
+}
+
+.editor-box > .dxc-editor.editor {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    border-radius: 0;
+    --dxc-light-background: transparent;
+    --dxc-dark-background: transparent;
+}

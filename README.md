@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/connetto-rs/rlsish/actions/workflows/ci.yml/badge.svg)](https://github.com/connetto-rs/rlsish/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/connetto-rs/rlsish/blob/main/LICENSE)
+[![Demo](https://img.shields.io/badge/demo-rlsish.luca.phd-orange.svg)](https://rlsish.luca.phd)
 
 Rust crate answering in memory the subset of RLS access rules directly from loaded rows. Where a policy reads other rows, `rlsish` hands back the policy as SQL for PostgreSQL to answer on the same row. The name reads as "relish".
 
