@@ -49,11 +49,11 @@ fn judged(
             .map(|(name, value)| ((*name).into(), (*value).into()))
             .collect(),
     };
+    let judge = rlsish::Judge::new(&database, &deployment, docs, statement, &request.role)?;
+    let row = judge.image(&row);
     let (existing, resulting) = match statement {
         rlsish::Statement::Insert { .. } => (None, Some(&row)),
         _ => (Some(&row), None),
     };
-    Ok(rlsish::judge(
-        &database, &deployment, docs, statement, &request, existing, resulting,
-    )?)
+    Ok(judge.request(&request)?.answer(existing, resulting)?)
 }

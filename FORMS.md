@@ -8,6 +8,22 @@ CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, org INT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ```
 
+# Compiled gates
+
+`Judge::request` compiles gates once after substituting roles and typed scalar setting values.
+
+| Form below | Evaluation |
+| --- | --- |
+| Column compared with a supplied scalar setting | Compiled |
+| Column in a set the request carries | Engine fallback, the compiler lifts the unresolved set read as a caller term |
+| Column compared with the acting role | Compiled |
+| Permissive and restrictive policies | Compiled when their predicates compile |
+| Write check refuses | Compiled for the scalar comparison below |
+| Missing privilege | Settled before gate evaluation |
+| Policy reading its own table | Recursion settled before gate evaluation |
+
+A setting the request leaves unset keeps its gate on the engine path. Unsupported predicates also fall back to the engine, and lifted membership terms remain unknown without their rows. Compilation does not settle the forms left to PostgreSQL below.
+
 # Answered from the row
 
 ## A column compared with a request setting

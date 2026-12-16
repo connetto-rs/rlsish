@@ -103,6 +103,10 @@ pub struct Replay {
     pub answers: Vec<EngineAnswer>,
     /// How many probes rlsish settled without PostgreSQL.
     pub settled: usize,
+    /// Compiled gate evaluations checked against the engine.
+    pub compiled: usize,
+    /// Gate evaluations using the engine fallback.
+    pub fallback: usize,
     /// Every settled probe whose residual PostgreSQL answers otherwise.
     pub contradictions: Vec<Contradiction>,
 }
@@ -163,6 +167,8 @@ pub fn replay(
                     .collect(),
                 refusal: Some(reason),
                 settled: 0,
+                compiled: 0,
+                fallback: 0,
                 contradictions: Vec::new(),
             });
         }
@@ -180,6 +186,8 @@ pub fn replay(
         targets: targets(case, connection)?,
         connection,
         settled: 0,
+        compiled: 0,
+        fallback: 0,
         contradictions: Vec::new(),
     };
     let verdicts = probes
@@ -217,6 +225,8 @@ pub fn replay(
         refusal,
         answers,
         settled: run.settled,
+        compiled: run.compiled,
+        fallback: run.fallback,
         contradictions: run.contradictions,
     })
 }
@@ -304,6 +314,30 @@ struct Target<'c> {
     write: Option<&'c Write>,
     existing: Option<Value>,
     resulting: Option<Value>,
+}
+
+impl Target<'_> {
+    fn images(
+        &self,
+        connection: &mut PgConnection,
+        schema: &ParserDB,
+        table: &<ParserDB as DatabaseLike>::Table,
+    ) -> Result<[Option<Image>; 2], ParityError> {
+        let columns: Vec<String> = table
+            .columns(schema)
+            .map_err(crate::Error::from)?
+            .map(|column| column.stored_column_name().into_owned())
+            .collect();
+        let relation = identifier(&self.table.name);
+        let mut image_of = |row: Option<&Value>| {
+            row.map(|row| image(connection, &relation, &columns, row))
+                .transpose()
+        };
+        Ok([
+            image_of(self.existing.as_ref())?,
+            image_of(self.resulting.as_ref())?,
+        ])
+    }
 }
 
 /// The columns a target's statement reads, sets and inserts.
@@ -506,6 +540,8 @@ struct Run<'r, 'c> {
     targets: BTreeMap<(String, String), Target<'c>>,
     connection: &'r mut PgConnection,
     settled: usize,
+    compiled: usize,
+    fallback: usize,
     contradictions: Vec<Contradiction>,
 }
 
@@ -534,37 +570,34 @@ impl Run<'_, '_> {
             return Ok(Verdict::Refused(refused(target.table)));
         };
         let name = target.table.name.as_str();
-        let columns: Vec<String> = table
-            .columns(self.schema)
-            .map_err(crate::Error::from)?
-            .map(|column| column.stored_column_name().into_owned())
-            .collect();
         let reached = Reached::of(target);
         let statement = reached.statement(target.shape);
-        let relation = identifier(name);
-        let existing = target
-            .existing
-            .as_ref()
-            .map(|row| image(self.connection, &relation, &columns, row))
-            .transpose()?;
-        let resulting = target
-            .resulting
-            .as_ref()
-            .map(|row| image(self.connection, &relation, &columns, row))
-            .transpose()?;
+        let [existing, resulting] = target.images(self.connection, self.schema, table)?;
         let request = Request {
             role: caller.role.clone(),
             settings: caller.settings.clone(),
         };
-        let local = match crate::judge(
+        let judge = match crate::Judge::new(
             self.schema,
             self.deployment,
             table,
             statement,
-            &request,
-            existing.as_ref(),
-            resulting.as_ref(),
+            &request.role,
         ) {
+            Ok(judge) => judge,
+            Err(error) => return Ok(Verdict::Failed(error.to_string())),
+        };
+        let requested = match judge.request(&request) {
+            Ok(requested) => requested,
+            Err(error) => return Ok(Verdict::Failed(error.to_string())),
+        };
+        let (compiled, fallback) =
+            requested.check_compiled(existing.as_ref(), resulting.as_ref())?;
+        self.compiled += compiled;
+        self.fallback += fallback;
+        let existing_row = existing.as_ref().map(|image| judge.image(image));
+        let resulting_row = resulting.as_ref().map(|image| judge.image(image));
+        let local = match requested.answer(existing_row.as_ref(), resulting_row.as_ref()) {
             Ok(local) => local,
             Err(error) => return Ok(Verdict::Failed(error.to_string())),
         };

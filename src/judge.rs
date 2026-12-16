@@ -6,7 +6,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::ops::ControlFlow;
+use core::{fmt::Display, ops::ControlFlow};
+
+use sql_predicate_vm::{
+    Compiled, Possible, Tri, Vm, VmError, backend::Postgres, catalog::column_scalar_family,
+};
 
 use sql_traits::{
     prelude::*,
@@ -21,7 +25,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::{Error, Image, Request};
+use crate::{Error, Image, ImageRow, Request, Row, image::ImageColumn};
 
 pub(crate) const INSUFFICIENT_PRIVILEGE: &str = "42501";
 pub(crate) const INFINITE_RECURSION: &str = "42P17";
@@ -158,9 +162,11 @@ pub fn judge<DB: DatabaseLike>(
     existing: Option<&Image>,
     resulting: Option<&Image>,
 ) -> Result<Answer, Error> {
-    Judge::new(database, deployment, table, statement, &request.role)?
-        .request(request)?
-        .answer(existing, resulting)
+    let judge = Judge::new(database, deployment, table, statement, &request.role)?;
+    judge.request(request)?.answer(
+        existing.map(|image| judge.image(image)).as_ref(),
+        resulting.map(|image| judge.image(image)).as_ref(),
+    )
 }
 
 /// What `statement` on one table does to a row when one role runs it, read
@@ -170,6 +176,7 @@ pub struct Judge<'db, DB: DatabaseLike> {
     deployment: &'db Deployment,
     table: &'db DB::Table,
     role: String,
+    columns: Vec<ImageColumn>,
     prepared: Prepared,
 }
 
@@ -185,9 +192,6 @@ enum Prepared {
         /// Whether the role holds the privileges the statement needs.
         privileged: bool,
         gates: Vec<Gate>,
-        /// The stored names of the columns the gates read, absent where a
-        /// gate may read the whole row.
-        read: Option<BTreeSet<String>>,
     },
 }
 
@@ -195,9 +199,8 @@ enum Prepared {
 struct Gate {
     failure: GateFailure,
     row: RowVersion,
-    /// The policies, reading the prepared role where they read the acting
-    /// role and the deployment's login role where they read the login role.
     predicate: Expr,
+    read: Option<BTreeSet<String>>,
 }
 
 impl<'db, DB: DatabaseLike> Judge<'db, DB> {
@@ -230,32 +233,51 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                 let gates: Vec<Gate> = gates
                     .iter()
                     .map(|gate| {
+                        let predicate = parse(&predicate(gate))?;
                         Ok(Gate {
                             failure: gate.failure(),
                             row: gate.row(),
-                            predicate: substituted(parse(&predicate(gate))?, role, deployment),
+                            read: read_columns::<DB>(table, &predicate),
+                            predicate,
                         })
                     })
                     .collect::<Result<_, Error>>()?;
-                let read = gates.iter().try_fold(BTreeSet::new(), |mut read, gate| {
-                    read.append(&mut read_columns::<DB>(table, &gate.predicate)?);
-                    Some(read)
-                });
                 Prepared::Gated {
                     planned: planned(database, deployment, table, statement, role),
                     privileged,
                     gates,
-                    read,
                 }
             }
         };
+        let table_id = database
+            .table_id(table)
+            .and_then(|index| u32::try_from(index).ok());
+        let columns = table
+            .columns(database)?
+            .enumerate()
+            .map(|(index, column)| ImageColumn {
+                name: column.stored_column_name().into_owned(),
+                family: table_id.and_then(|table_id| {
+                    u16::try_from(index)
+                        .ok()
+                        .and_then(|column_id| column_scalar_family(database, table_id, column_id))
+                }),
+            })
+            .collect();
         Ok(Self {
             database,
             deployment,
             table,
             role: role.into(),
+            columns,
             prepared,
         })
+    }
+
+    /// Lends an image as a row of this judge's table.
+    #[must_use]
+    pub fn image<'image>(&'image self, image: &'image Image) -> ImageRow<'image> {
+        ImageRow::new(image, &self.columns)
     }
 
     /// The judge asked by `request`, which settles once what does not depend
@@ -285,9 +307,16 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             Prepared::Gated {
                 privileged: false, ..
             } => Asked::Unprivileged,
-            Prepared::Gated { gates, read, .. } => Asked::Gated(Gated {
+            Prepared::Gated { gates, .. } => Asked::Gated(Gated {
                 gates,
-                read: read.as_ref(),
+                predicates: gates
+                    .iter()
+                    .map(|gate| substituted(gate.predicate.clone(), &request.role, self.deployment))
+                    .collect(),
+                compiled: gates
+                    .iter()
+                    .map(|gate| self.compile_gate(gate, request))
+                    .collect::<Result<_, Error>>()?,
                 settings: setting_pins(request)?,
             }),
         };
@@ -299,6 +328,48 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
         })
     }
 
+    /// Compiles a gate after reading its request values.
+    fn compile_gate(&self, gate: &Gate, request: &Request) -> Result<Option<CompiledGate>, Error> {
+        let Some(table_id) = self
+            .database
+            .table_id(self.table)
+            .and_then(|index| u32::try_from(index).ok())
+        else {
+            return Ok(None);
+        };
+        let mut predicate = substituted(gate.predicate.clone(), &request.role, self.deployment);
+        let settled = sql_traits::utils::walk::walk_mut(
+            &mut predicate,
+            &mut RequestReads {
+                database: self.database,
+                deployment: self.deployment,
+                request,
+            },
+        );
+        if let ControlFlow::Break(result) = settled {
+            result?;
+            return Ok(None);
+        }
+        Ok(sql_predicate_vm::compile::<Postgres, _>(
+            &predicate,
+            table_id,
+            self.database,
+            &PostgreSqlDialect {},
+            None,
+        )
+        .ok()
+        .filter(|compiled| {
+            !compiled
+                .terms
+                .iter()
+                .any(sql_predicate_vm::CompiledTerm::compares_the_caller)
+        })
+        .map(|compiled| CompiledGate {
+            terms: vec![Possible::ANY; compiled.terms.len()],
+            compiled,
+        }))
+    }
+
     /// Whether a value of `planned`, which PostgreSQL's planner computes,
     /// may raise under `request`, as it does where rlsish cannot list or
     /// evaluate those values.
@@ -308,6 +379,53 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                 .iter()
                 .any(|value| may_raise(self.database, self.deployment, self.table, value, request))
         })
+    }
+}
+
+/// Reads complete setting expressions before their children.
+struct RequestReads<'request, DB: DatabaseLike> {
+    database: &'request DB,
+    deployment: &'request Deployment,
+    request: &'request Request,
+}
+
+impl<DB: DatabaseLike> sqlparser::ast::VisitorMut for RequestReads<'_, DB> {
+    type Break = Result<(), Error>;
+
+    fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        let read =
+            match self
+                .deployment
+                .setting_read(self.database, expression, IdentifierCase::AsWritten)
+            {
+                Ok(Some(read)) => read,
+                Ok(None) => return ControlFlow::Continue(()),
+                Err(error) => return ControlFlow::Break(Err(Error::from(error))),
+            };
+        let Some(held) = self
+            .request
+            .settings
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(read.setting().name()))
+            .map(|(_, value)| value.as_str())
+        else {
+            return ControlFlow::Break(Ok(()));
+        };
+        let value = match read.read(Some(held)) {
+            Ok(RequestValue::Value(value)) => Value::SingleQuotedString(value.to_string()),
+            Ok(RequestValue::Null) => Value::Null,
+            Ok(RequestValue::Raises(_) | RequestValue::Undecided) => {
+                return ControlFlow::Break(Ok(()));
+            }
+            Err(error) => return ControlFlow::Break(Err(Error::from(error))),
+        };
+        *expression = Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(Expr::Value(value.into())),
+            data_type: read.data_type().clone(),
+            format: None,
+        };
+        ControlFlow::Continue(())
     }
 }
 
@@ -334,11 +452,16 @@ enum Asked<'j> {
 /// The gates a request evaluates on each row, with what it pins of every row.
 struct Gated<'j> {
     gates: &'j [Gate],
-    /// The stored names of the columns the gates read, every column where
-    /// absent.
-    read: Option<&'j BTreeSet<String>>,
+    predicates: Vec<Expr>,
+    compiled: Vec<Option<CompiledGate>>,
     /// What the request sets, as [`setting_pins`] spells it.
     settings: Vec<Expr>,
+}
+
+/// A program and the open truths of its lifted terms.
+struct CompiledGate {
+    compiled: Compiled<Postgres>,
+    terms: Vec<Possible>,
 }
 
 impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
@@ -354,11 +477,14 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
     ///
     /// Returns an [`Error`] when the schema cannot answer or a gate reads a
     /// row version not supplied.
-    pub fn answer(
+    pub fn answer<R: Row + ?Sized>(
         &self,
-        existing: Option<&Image>,
-        resulting: Option<&Image>,
-    ) -> Result<Answer, Error> {
+        existing: Option<&R>,
+        resulting: Option<&R>,
+    ) -> Result<Answer, Error>
+    where
+        R::Error: Display + core::fmt::Debug,
+    {
         let gated = match &self.asked {
             Asked::Settled(answer) => return Ok((*answer).clone()),
             Asked::PlanningMayRaise => return Ok(Answer::Undecided),
@@ -366,26 +492,164 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
             Asked::Gated(gated) => gated,
         };
         let memo = TruthMemo::new();
+        let mut vm = Vm::<Postgres>::new();
         for failure in [GateFailure::Filter, GateFailure::Raise] {
-            let truths = self.truths(gated, failure, existing, resulting, &memo)?;
-            let calm = truths
+            let mut calm = true;
+            let mut rejected = false;
+            let mut open = false;
+            for (index, gate) in gated
+                .gates
                 .iter()
-                .all(|(_, truth)| truth.raising == Raising::Never);
-            if calm && truths.iter().any(|(_, truth)| !truth.outcomes.truth) {
+                .enumerate()
+                .filter(|(_, gate)| gate.failure == failure)
+            {
+                let row = image(gate, existing, resulting)?;
+                let truth = self.gate_truth(gated, index, row, &memo, &mut vm)?;
+                calm &= truth.raising == Raising::Never;
+                rejected |= !truth.outcomes.truth;
+                open |= truth.outcomes != Outcomes::TRUE;
+            }
+            if calm && rejected {
                 return Ok(match failure {
                     GateFailure::Filter => Answer::Filtered,
                     GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
                 });
             }
-            if !calm
-                || truths
-                    .iter()
-                    .any(|(_, truth)| truth.outcomes != Outcomes::TRUE)
-            {
+            if !calm || open {
                 return Ok(Answer::Undecided);
             }
         }
         Ok(Answer::Allowed)
+    }
+
+    /// Evaluates a gate through its program or the symbolic engine.
+    fn gate_truth<R: Row + ?Sized>(
+        &self,
+        gated: &Gated<'_>,
+        index: usize,
+        row: &R,
+        memo: &TruthMemo<'db>,
+        vm: &mut Vm<Postgres>,
+    ) -> Result<ExpressionTruth, Error>
+    where
+        R::Error: Display + core::fmt::Debug,
+    {
+        if let Some(compiled) = &gated.compiled[index] {
+            match vm.eval_with_terms(&compiled.compiled.program, row, &compiled.terms, None) {
+                Ok(possible) if possible.undecided() => {}
+                Ok(possible) => {
+                    let outcomes = match possible.tri() {
+                        Tri::True => Outcomes::TRUE,
+                        Tri::False => Outcomes::FALSE,
+                        Tri::Unknown => Outcomes::NULL,
+                    };
+                    return Ok(ExpressionTruth {
+                        outcomes,
+                        raising: Raising::Never,
+                    });
+                }
+                Err(VmError::Refused(_)) => {
+                    return Ok(ExpressionTruth {
+                        outcomes: Outcomes::ANY,
+                        raising: Raising::Sometimes,
+                    });
+                }
+                Err(VmError::Cell(error)) => return Err(Error::Row(error.to_string())),
+                Err(error) => return Err(Error::Vm(format!("{error:?}"))),
+            }
+        }
+        let gate = &gated.gates[index];
+        let rendered = self.render(gate, row)?;
+        let pins = column_pins(
+            self.judge.database,
+            self.judge.table,
+            &rendered,
+            gate.read.as_ref(),
+        )?;
+        self.evaluated(gated, &gated.predicates[index], &pins, memo)
+    }
+
+    /// Renders the cells an engine gate reads.
+    fn render<R: Row + ?Sized>(&self, gate: &Gate, row: &R) -> Result<Image, Error>
+    where
+        R::Error: Display + core::fmt::Debug,
+    {
+        let mut cells = Vec::new();
+        for (index, column) in self.judge.columns.iter().enumerate() {
+            if gate
+                .read
+                .as_ref()
+                .is_some_and(|read| !read.contains(&column.name))
+            {
+                continue;
+            }
+            let column_id = u16::try_from(index).map_err(|error| Error::Row(error.to_string()))?;
+            if let Some(text) = row
+                .cell_text(column_id)
+                .map_err(|error| Error::Row(error.to_string()))?
+            {
+                cells.push((column.name.clone(), text.into_text()));
+            }
+        }
+        Ok(cells.into_iter().collect())
+    }
+
+    /// Checks each compiled gate against the symbolic engine on these rows.
+    #[cfg(any(test, feature = "parity"))]
+    pub(crate) fn check_compiled(
+        &self,
+        existing: Option<&Image>,
+        resulting: Option<&Image>,
+    ) -> Result<(usize, usize), Error> {
+        let Asked::Gated(gated) = &self.asked else {
+            return Ok((0, 0));
+        };
+        let mut counts = (0, 0);
+        let mut vm = Vm::<Postgres>::new();
+        let memo = TruthMemo::new();
+        for (index, gate) in gated.gates.iter().enumerate() {
+            let Some(_) = &gated.compiled[index] else {
+                counts.1 += 1;
+                continue;
+            };
+            let Ok(image) = image(gate, existing, resulting) else {
+                continue;
+            };
+            counts.0 += 1;
+            let engine = truth(
+                self.judge.database,
+                self.judge.deployment,
+                self.judge.table,
+                gate.predicate.clone(),
+                self.request,
+                image,
+            )?;
+            let rejected = match gate.failure {
+                GateFailure::Filter => Answer::Filtered,
+                GateFailure::Raise => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
+            };
+            let answer = |truth: ExpressionTruth| {
+                if truth.raising != Raising::Never {
+                    Answer::Undecided
+                } else if truth.outcomes == Outcomes::TRUE {
+                    Answer::Allowed
+                } else if !truth.outcomes.truth {
+                    rejected.clone()
+                } else {
+                    Answer::Undecided
+                }
+            };
+            let expected = answer(engine);
+            let actual =
+                answer(self.gate_truth(gated, index, &self.judge.image(image), &memo, &mut vm)?);
+            if actual != expected {
+                return Err(Error::Vm(format!(
+                    "compiled gate {} gave {actual:?}, engine gave {expected:?} on {image:?} for {:?}",
+                    gate.predicate, self.request,
+                )));
+            }
+        }
+        Ok(counts)
     }
 
     /// The parts of the statement that leave [`RequestJudge::answer`]
@@ -453,8 +717,15 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
                 if whole.raising == Raising::Never && whole.outcomes == Outcomes::TRUE {
                     continue;
                 }
-                let pins = self.column_pins(gated, image(gate, existing, resulting)?)?;
-                for (leaf, negated) in leaves(&gate.predicate, false) {
+                let pins = column_pins(
+                    judge.database,
+                    judge.table,
+                    image(gate, existing, resulting)?,
+                    gate.read.as_ref(),
+                )?;
+                let predicate =
+                    substituted(gate.predicate.clone(), &self.request.role, judge.deployment);
+                for (leaf, negated) in leaves(&predicate, false) {
                     let part = self.evaluated(gated, &leaf, &pins, &memo)?;
                     let outcomes = part.outcomes;
                     let (passes, fails) = if negated {
@@ -478,6 +749,7 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
 
     /// What each gate of `gated` that fails as `failure` can evaluate to on
     /// the row version it reads.
+    #[cfg(any(test, feature = "parity"))]
     fn truths<'g>(
         &self,
         gated: &'g Gated<'_>,
@@ -489,18 +761,18 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
         gated
             .gates
             .iter()
-            .filter(|gate| gate.failure == failure)
-            .map(|gate| {
-                let pins = self.column_pins(gated, image(gate, existing, resulting)?)?;
-                Ok((gate, self.evaluated(gated, &gate.predicate, &pins, memo)?))
+            .zip(&gated.predicates)
+            .filter(|(gate, _)| gate.failure == failure)
+            .map(|(gate, predicate)| {
+                let pins = column_pins(
+                    self.judge.database,
+                    self.judge.table,
+                    image(gate, existing, resulting)?,
+                    gate.read.as_ref(),
+                )?;
+                Ok((gate, self.evaluated(gated, predicate, &pins, memo)?))
             })
             .collect()
-    }
-
-    /// The values `image` holds of the columns `gated` reads, as
-    /// [`column_pins`] spells them.
-    fn column_pins(&self, gated: &Gated<'_>, image: &Image) -> Result<Vec<Expr>, Error> {
-        column_pins(self.judge.database, self.judge.table, image, gated.read)
     }
 
     /// What `expression`, a part of a gate of `gated`, can evaluate to on the
@@ -526,11 +798,11 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
 }
 
 /// The row version `gate` reads.
-fn image<'i>(
+fn image<'i, R: ?Sized>(
     gate: &Gate,
-    existing: Option<&'i Image>,
-    resulting: Option<&'i Image>,
-) -> Result<&'i Image, Error> {
+    existing: Option<&'i R>,
+    resulting: Option<&'i R>,
+) -> Result<&'i R, Error> {
     match gate.row {
         RowVersion::Existing => existing.ok_or(Error::MissingImage("existing")),
         RowVersion::Inserted | RowVersion::Updated => {
@@ -855,6 +1127,253 @@ mod tests {
 
     use super::*;
 
+    /// Array cells keep their nullness when a gate needs the engine.
+    #[test]
+    fn array_cells_reach_the_engine() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE docs (identifiers INTEGER[]);
+             GRANT SELECT ON docs TO app;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY present ON docs USING (identifiers IS NOT NULL);",
+        )
+        .expect("the schema");
+        let deployment = Deployment::new("app", ["app"], vec![]).expect("the deployment");
+        let table = database.tables().next().expect("the table");
+        let judge = Judge::new(
+            &database,
+            &deployment,
+            table,
+            Statement::Select {
+                columns: &["identifiers"],
+            },
+            "app",
+        )
+        .expect("the judge");
+        let request = Request {
+            role: "app".into(),
+            settings: BTreeMap::new(),
+        };
+        let asked = judge.request(&request).expect("the request");
+        for (value, expected) in [(Some("{1,2}"), Answer::Allowed), (None, Answer::Filtered)] {
+            let image = Image::from_iter([("identifiers".into(), value.map(String::from))]);
+            assert_eq!(
+                asked
+                    .answer(Some(&judge.image(&image)), None)
+                    .expect("the answer"),
+                expected
+            );
+            asked
+                .check_compiled(Some(&image), None)
+                .expect("the paths agree");
+        }
+    }
+
+    /// Compiled setting reads preserve the engine's row answer.
+    #[test]
+    fn compiled_settings_agree_with_the_engine() {
+        for (policy, data_type, setting, owner, expected, compiles) in [
+            (
+                "owner = current_setting('app.x', true)",
+                DataType::Text,
+                Some("alice"),
+                Some("alice"),
+                Answer::Allowed,
+                true,
+            ),
+            (
+                "owner = current_setting('app.x', true)",
+                DataType::Text,
+                None,
+                Some("alice"),
+                Answer::Undecided,
+                false,
+            ),
+            (
+                "current_setting('app.x', true) = owner",
+                DataType::Text,
+                None,
+                Some("alice"),
+                Answer::Undecided,
+                false,
+            ),
+            (
+                "owner = current_setting('app.x', true)",
+                DataType::Text,
+                Some("alice"),
+                None,
+                Answer::Filtered,
+                true,
+            ),
+            (
+                "owner = current_setting('app.x')",
+                DataType::Text,
+                None,
+                Some("alice"),
+                Answer::Undecided,
+                false,
+            ),
+            (
+                "owner = NULLIF(current_setting('app.x', true), '')",
+                DataType::Text,
+                Some(""),
+                Some("alice"),
+                Answer::Filtered,
+                true,
+            ),
+            (
+                "id = current_setting('app.x', true)::integer",
+                DataType::Int(None),
+                Some("invalid"),
+                Some("alice"),
+                Answer::Undecided,
+                false,
+            ),
+            (
+                "id = ANY(current_setting('app.x', true)::integer[])",
+                DataType::Array(sqlparser::ast::ArrayElemTypeDef::SquareBracket(
+                    Box::new(DataType::Int(None)),
+                    None,
+                )),
+                Some("{}"),
+                Some("alice"),
+                Answer::Filtered,
+                false,
+            ),
+        ] {
+            check_setting(policy, data_type, setting, owner, &expected, compiles);
+        }
+    }
+
+    /// A delimited request set retains the engine's membership evaluation.
+    #[test]
+    fn a_delimited_request_set_retains_the_engine() {
+        check_setting(
+            "id = ANY(string_to_array(current_setting('app.x'), ',')::integer[])",
+            DataType::Text,
+            Some("1,2"),
+            Some("alice"),
+            &Answer::Allowed,
+            false,
+        );
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);",
+        )
+        .expect("the schema");
+        let predicate = parse("id = ANY(string_to_array(CAST('1,2' AS TEXT), ',')::integer[])")
+            .expect("the predicate");
+        let compiled = sql_predicate_vm::compile::<Postgres, _>(
+            &predicate,
+            0,
+            &database,
+            &PostgreSqlDialect {},
+            None,
+        )
+        .expect("the caller term compiles");
+        assert!(
+            compiled
+                .terms
+                .iter()
+                .any(sql_predicate_vm::CompiledTerm::compares_the_caller)
+        );
+    }
+
+    /// Checks a request setting's compilation and row answer.
+    fn check_setting(
+        policy: &str,
+        data_type: DataType,
+        setting: Option<&str>,
+        owner: Option<&str>,
+        expected: &Answer,
+        compiles: bool,
+    ) {
+        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+                 GRANT SELECT ON docs TO app; ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON docs USING ({policy});"
+        ))
+        .expect("the schema parses");
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value("app.x", SettingValue::Caller(data_type))
+                    .expect("the setting"),
+            ],
+        )
+        .expect("the deployment");
+        let table = database.tables().next().expect("the table");
+        let judge = Judge::new(
+            &database,
+            &deployment,
+            table,
+            Statement::Select { columns: &["id"] },
+            "app",
+        )
+        .expect("the judge");
+        let request = Request {
+            role: "app".into(),
+            settings: setting
+                .map(|value| BTreeMap::from([("app.x".into(), value.into())]))
+                .unwrap_or_default(),
+        };
+        let row = Image::from_iter([
+            ("id".into(), Some("1".into())),
+            ("owner".into(), owner.map(String::from)),
+        ]);
+        let asked = judge.request(&request).expect("the request");
+        let Asked::Gated(gated) = &asked.asked else {
+            assert!(!compiles, "{policy}");
+            assert_eq!(
+                asked
+                    .answer(Some(&judge.image(&row)), None)
+                    .expect("the answer"),
+                *expected,
+                "{policy}"
+            );
+            return;
+        };
+        assert_eq!(
+            gated.compiled.iter().all(Option::is_some),
+            compiles,
+            "{policy}"
+        );
+        assert_eq!(
+            asked
+                .answer(Some(&judge.image(&row)), None)
+                .expect("the answer"),
+            *expected,
+            "{policy}"
+        );
+        for (gate, compiled) in gated.gates.iter().zip(&gated.compiled) {
+            if let Some(compiled) = compiled {
+                let engine = truth(
+                    &database,
+                    &deployment,
+                    table,
+                    gate.predicate.clone(),
+                    &request,
+                    &row,
+                )
+                .expect("the engine");
+                let possible = Vm::new()
+                    .eval_with_terms(
+                        &compiled.compiled.program,
+                        &judge.image(&row),
+                        &compiled.terms,
+                        None,
+                    )
+                    .expect("the VM");
+                assert_eq!(
+                    possible.tri() == Tri::True,
+                    engine.outcomes == Outcomes::TRUE,
+                    "{policy}"
+                );
+                assert_eq!(engine.raising, Raising::Never, "{policy}");
+            }
+        }
+    }
+
     #[test]
     fn a_setting_read_through_nullif_settles_the_row() {
         let database = ParserDB::parse::<PostgreSqlDialect>(
@@ -1101,7 +1620,7 @@ mod tests {
             judge
                 .request(request)
                 .expect("the role is prepared")
-                .answer(Some(row), None)
+                .answer(Some(&judge.image(row)), None)
                 .expect("the row is judged")
         })
     }
@@ -1249,7 +1768,7 @@ mod tests {
         let answer = |role: &str, owner: &str| {
             judge
                 .request(&acting(role))?
-                .answer(Some(&owned(owner)), None)
+                .answer(Some(&judge.image(&owned(owner))), None)
         };
         assert_eq!(answer("app", "app").expect("judged"), Answer::Allowed);
         assert_eq!(answer("app", "auditor").expect("judged"), Answer::Filtered);
@@ -1317,7 +1836,7 @@ mod tests {
             judge
                 .request(&request)
                 .expect("the role is prepared")
-                .answer(Some(&row), None)
+                .answer(Some(&judge.image(&row)), None)
                 .expect("the row is judged")
         };
         assert_eq!(answer("alice"), Answer::Allowed);
@@ -1381,7 +1900,7 @@ mod tests {
                 judge
                     .request(&request)
                     .expect("the role is prepared")
-                    .answer(Some(&row), None)
+                    .answer(Some(&judge.image(&row)), None)
                     .expect("the row is judged")
             };
             assert_eq!(answer("alice"), Answer::Allowed, "{policy}");
