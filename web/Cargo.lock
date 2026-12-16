@@ -3041,7 +3041,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-predicate-vm"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=upstream%2Fpg-typed-constants#07aada64b7e028e1b512a84cfab2811a52731b0b"
+source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#b0e62bf9eead2d94ecfe3ef40b2cd57d23ea325d"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -3062,7 +3062,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#63fd7f299dd58b7d1be82a5eb6ee7f6ae5f0a10a"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#cabae3d78bad33a979d2997e99b752cd425f112a"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3083,7 +3083,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#a409fab55adcd8f3ba37889a1c0507a6ef88ad58"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#563e0d11808db9aad59198e519d14af0a67ddad2"
 dependencies = [
  "bigdecimal",
  "jiff",
@@ -3095,7 +3095,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "log",
  "sqlparser_derive",
@@ -3116,12 +3116,13 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#9f2ddd6ee5685d3f4d9e0b0bb10e2802089ec9fe"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#c51722f3638f5b656bc81af8e672a6e65a8ae15c"
 dependencies = [
  "rpds",
  "sql-values",
  "sqlparser",
  "sqlparser-walk",
+ "sqlstate",
 ]
 
 [[package]]
@@ -3137,7 +3138,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#18cc9712c06236be63cf6b248bdba9430110b4b8"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#0e123a46428640beea8c3fe2a5a089692860e2b1"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
@@ -3158,7 +3159,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "proc-macro2",
  "quote",

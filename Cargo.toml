@@ -21,7 +21,7 @@ diesel = { version = "2.4.0", features = ["postgres", "serde_json"], optional = 
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
-sql-predicate-vm = { git = "https://github.com/connetto-rs/subql", branch = "upstream/pg-typed-constants", default-features = false }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", branch = "main", default-features = false }
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
 thiserror = { version = "2", default-features = false }
 
