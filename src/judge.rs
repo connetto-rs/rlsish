@@ -1250,44 +1250,30 @@ mod tests {
                 Some("{}"),
                 Some("alice"),
                 Answer::Filtered,
-                false,
+                true,
             ),
         ] {
             check_setting(policy, data_type, setting, owner, &expected, compiles);
         }
     }
 
-    /// A delimited request set retains the engine's membership evaluation.
+    /// A delimited request set compiles to membership in its elements.
     #[test]
-    fn a_delimited_request_set_retains_the_engine() {
-        check_setting(
-            "id = ANY(string_to_array(current_setting('app.x'), ',')::integer[])",
-            DataType::Text,
-            Some("1,2"),
-            Some("alice"),
-            &Answer::Allowed,
-            false,
-        );
-        let database = ParserDB::parse::<PostgreSqlDialect>(
-            "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);",
-        )
-        .expect("the schema");
-        let predicate = parse("id = ANY(string_to_array(CAST('1,2' AS TEXT), ',')::integer[])")
-            .expect("the predicate");
-        let compiled = sql_predicate_vm::compile::<Postgres, _>(
-            &predicate,
-            0,
-            &database,
-            &PostgreSqlDialect {},
-            None,
-        )
-        .expect("the caller term compiles");
-        assert!(
-            compiled
-                .terms
-                .iter()
-                .any(sql_predicate_vm::CompiledTerm::compares_the_caller)
-        );
+    fn a_delimited_request_set_compiles() {
+        for (setting, expected) in [
+            ("1,2", Answer::Allowed),
+            ("2,3", Answer::Filtered),
+            ("", Answer::Filtered),
+        ] {
+            check_setting(
+                "id = ANY(string_to_array(current_setting('app.x'), ',')::integer[])",
+                DataType::Text,
+                Some(setting),
+                Some("alice"),
+                &expected,
+                true,
+            );
+        }
     }
 
     /// Checks a request setting's compilation and row answer.
