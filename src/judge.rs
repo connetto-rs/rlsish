@@ -9,7 +9,7 @@ use alloc::{
 use core::{cell::RefCell, fmt::Display, ops::ControlFlow};
 
 use sql_predicate_vm::{
-    Compiled, Possible, Tri, Vm, VmError, backend::Postgres, catalog::column_scalar_family,
+    Compiled, Possible, Tri, Vm, VmError, backend::Postgres, catalog::column_scalar_kind,
 };
 
 use sql_traits::{
@@ -257,10 +257,13 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             .enumerate()
             .map(|(index, column)| ImageColumn {
                 name: column.stored_column_name().into_owned(),
-                family: table_id.and_then(|table_id| {
+                declared: table_id.and_then(|table_id| {
                     u16::try_from(index)
                         .ok()
-                        .and_then(|column_id| column_scalar_family(database, table_id, column_id))
+                        .and_then(|column_id| {
+                            column_scalar_kind::<Postgres, _>(database, table_id, column_id)
+                        })
+                        .and_then(|kind| kind.declared_type())
                 }),
             })
             .collect();

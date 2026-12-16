@@ -7,12 +7,10 @@ use alloc::{
 use sql_predicate_vm::{
     ColumnId, Row as VmRow,
     backend::{
-        Postgres, ScalarFamily, Value,
-        pg_text::{CellText, cell_text},
+        DeclaredType, Postgres, Value,
+        pg_text::{CellText, CellValueError, cell_text, cell_value},
     },
-    literals::SqlLiteralParse,
 };
-use sqlparser::ast::Value as SqlValue;
 
 use crate::Error;
 
@@ -31,7 +29,7 @@ pub trait Row: VmRow<Postgres> {
 #[derive(Debug)]
 pub(crate) struct ImageColumn {
     pub(crate) name: String,
-    pub(crate) family: Option<ScalarFamily>,
+    pub(crate) declared: Option<DeclaredType>,
 }
 
 /// An [`Image`] read through its table's column types.
@@ -59,30 +57,17 @@ impl VmRow<Postgres> for ImageRow<'_> {
             Some(None) => return Ok(Cow::Owned(Value::Null)),
             Some(Some(text)) => text,
         };
-        let Some(family) = column.family else {
+        let Some(declared) = column.declared else {
             return Ok(Cow::Owned(Value::Missing));
         };
-        let literal = match family {
-            ScalarFamily::Int | ScalarFamily::Float | ScalarFamily::Decimal => {
-                SqlValue::Number(text.into(), false)
-            }
-            ScalarFamily::Bool => match text {
-                "t" | "true" => SqlValue::Boolean(true),
-                "f" | "false" => SqlValue::Boolean(false),
-                _ => SqlValue::SingleQuotedString(text.into()),
-            },
-            ScalarFamily::Bytes => match text.strip_prefix("\\x") {
-                Some(hexadecimal) => SqlValue::HexStringLiteral(hexadecimal.into()),
-                None => SqlValue::SingleQuotedString(text.into()),
-            },
-            _ => SqlValue::SingleQuotedString(text.into()),
-        };
-        Postgres::parse_literal(&literal, family.into())
-            .map(Cow::Owned)
-            .map_err(|error| Error::ColumnParse {
+        match cell_value(text, declared) {
+            Ok(value) => Ok(Cow::Owned(value)),
+            Err(CellValueError::Unmodelled(_)) => Ok(Cow::Owned(Value::Missing)),
+            Err(CellValueError::Refused(sqlstate)) => Err(Error::ColumnParse {
                 column: column.name.clone(),
-                message: error.to_string(),
-            })
+                message: sqlstate.to_string(),
+            }),
+        }
     }
 }
 
@@ -155,20 +140,21 @@ mod tests {
     use crate::Error;
     use sql_predicate_vm::{
         Row,
-        backend::{ScalarFamily, Value},
+        backend::{DeclaredType, IntWidth, Value},
     };
 
     #[test]
     fn invalid_carried_values_return_column_errors() {
-        for (family, text) in [
-            (ScalarFamily::Int, "not-an-integer"),
-            (ScalarFamily::Bool, "not-a-boolean"),
-            (ScalarFamily::Uuid, "not-a-uuid"),
-            (ScalarFamily::Bytes, "\\xzz"),
+        for (declared, text) in [
+            (DeclaredType::Int(IntWidth::ThirtyTwo), "not-an-integer"),
+            (DeclaredType::Int(IntWidth::Sixteen), "40000"),
+            (DeclaredType::Bool, "not-a-boolean"),
+            (DeclaredType::Uuid, "not-a-uuid"),
+            (DeclaredType::Bytes, "\\xzz"),
         ] {
             let columns = [ImageColumn {
                 name: "value".into(),
-                family: Some(family),
+                declared: Some(declared),
             }];
             let image = Image::from_iter([("value".into(), Some(text.into()))]);
             assert!(matches!(
@@ -179,10 +165,32 @@ mod tests {
     }
 
     #[test]
+    fn values_the_vm_cannot_hold_retain_their_text_for_the_engine() {
+        for (declared, text) in [
+            (DeclaredType::Timestamp, "infinity"),
+            (DeclaredType::Date, "-infinity"),
+            (DeclaredType::Json, "{\"a\": 1}"),
+        ] {
+            let columns = [ImageColumn {
+                name: "value".into(),
+                declared: Some(declared),
+            }];
+            let image = Image::from_iter([("value".into(), Some(text.into()))]);
+            assert!(
+                matches!(
+                    ImageRow::new(&image, &columns).cell(0).as_deref(),
+                    Ok(Value::Missing)
+                ),
+                "{declared:?} {text}"
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_scalars_retain_their_text_for_the_engine() {
         let columns = [ImageColumn {
             name: "value".into(),
-            family: None,
+            declared: None,
         }];
         let carried = Image::from_iter([("value".into(), Some("opaque".into()))]);
         assert!(matches!(
