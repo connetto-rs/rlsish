@@ -117,13 +117,16 @@ mod tests {
         statement: Statement<'_>,
         absent: Option<&str>,
     ) -> Option<(String, String)> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&alloc::format!(
-            "CREATE ROLE app;
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &alloc::format!(
+                "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner UUID, label TEXT);
             GRANT SELECT, INSERT ON docs TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             {policies}"
-        ))
+            ),
+        )
         .expect("the schema parses");
         let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
             .expect("a caller setting")

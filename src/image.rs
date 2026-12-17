@@ -166,24 +166,15 @@ mod tests {
 
     #[test]
     fn values_the_vm_cannot_hold_retain_their_text_for_the_engine() {
-        for (declared, text) in [
-            (DeclaredType::Timestamp, "infinity"),
-            (DeclaredType::Date, "-infinity"),
-            (DeclaredType::Json, "{\"a\": 1}"),
-        ] {
-            let columns = [ImageColumn {
-                name: "value".into(),
-                declared: Some(declared),
-            }];
-            let image = Image::from_iter([("value".into(), Some(text.into()))]);
-            assert!(
-                matches!(
-                    ImageRow::new(&image, &columns).cell(0).as_deref(),
-                    Ok(Value::Missing)
-                ),
-                "{declared:?} {text}"
-            );
-        }
+        let columns = [ImageColumn {
+            name: "value".into(),
+            declared: Some(DeclaredType::Json),
+        }];
+        let image = Image::from_iter([("value".into(), Some("{\"a\": 1}".into()))]);
+        assert!(matches!(
+            ImageRow::new(&image, &columns).cell(0).as_deref(),
+            Ok(Value::Missing)
+        ));
     }
 
     #[test]

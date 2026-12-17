@@ -1142,7 +1142,8 @@ mod tests {
     /// Array cells keep their nullness when a gate needs the engine.
     #[test]
     fn array_cells_reach_the_engine() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE docs (identifiers INTEGER[]);
              GRANT SELECT ON docs TO app;
@@ -1285,11 +1286,14 @@ mod tests {
         expected: &Answer,
         compiles: bool,
     ) {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
                  GRANT SELECT ON docs TO app; ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
                  CREATE POLICY own ON docs USING ({policy});"
-        ))
+            ),
+        )
         .expect("the schema parses");
         let deployment = Deployment::new(
             "app",
@@ -1374,7 +1378,8 @@ mod tests {
 
     #[test]
     fn a_setting_read_through_nullif_settles_the_row() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
             GRANT SELECT ON docs TO app;
@@ -1423,7 +1428,8 @@ mod tests {
 
     #[test]
     fn session_user_reads_the_login_role() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE login;
             CREATE ROLE app;
             GRANT app TO login;
@@ -1462,7 +1468,8 @@ mod tests {
 
     #[test]
     fn an_image_names_each_column_as_postgresql_stores_it() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE TABLE Docs (Id INT PRIMARY KEY, OwnerId TEXT);
             GRANT SELECT ON Docs TO app;
@@ -1510,7 +1517,8 @@ mod tests {
 
     #[test]
     fn a_statement_naming_no_column_needs_the_privilege_on_some_column() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE columns_only;
             CREATE ROLE ungranted;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
@@ -1563,8 +1571,10 @@ mod tests {
         value: Option<&str>,
         answer: impl FnOnce(&Judge<'_, ParserDB>, &Request, &Image) -> T,
     ) -> T {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE ROLE app;
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
             CREATE TABLE members (doc TEXT, member TEXT);
@@ -1572,7 +1582,8 @@ mod tests {
             {grant}
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY gate ON docs USING ({policy});"
-        ))
+            ),
+        )
         .expect("the schema parses");
         let deployment = Deployment::new(
             "app",
@@ -1695,7 +1706,8 @@ mod tests {
 
     #[test]
     fn recursive_policies_raise_before_the_privilege_check() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE TABLE ra (id INT);
             CREATE TABLE rb (id INT);
@@ -1730,7 +1742,8 @@ mod tests {
 
     #[test]
     fn a_prepared_judge_answers_only_the_role_it_was_prepared_for() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id INT, owner TEXT);
@@ -1778,7 +1791,8 @@ mod tests {
 
     #[test]
     fn a_setting_read_inside_a_helper_reads_the_request() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE ROLE helper_owner;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, tenant UUID);
@@ -1855,15 +1869,18 @@ mod tests {
             "owner = current_setting('app.user_id'::text, true)",
             "owner = caller()",
         ] {
-            let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-                "CREATE ROLE app;
+            let database = ParserDB::parse(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE ROLE app;
                 CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
                 GRANT SELECT ON docs TO app;
                 CREATE FUNCTION caller() RETURNS TEXT LANGUAGE sql STABLE
                     AS $$ SELECT current_setting('app.user_id'::text, true) $$;
                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
                 CREATE POLICY own ON docs USING ({policy});"
-            ))
+                ),
+            )
             .expect("the schema parses");
             let deployment = Deployment::new(
                 "app",

@@ -44,7 +44,7 @@ fn every_determined_result_reloads_equal() {
     let mut terms = 0;
     for fixture in fixtures() {
         let case = fixture.expect("the embedded fixture loads").case;
-        let Ok(database) = ParserDB::parse::<PostgreSqlDialect>(&case.schema) else {
+        let Ok(database) = ParserDB::parse(&PostgreSqlDialect {}, &case.schema) else {
             continue;
         };
         let deployment = case

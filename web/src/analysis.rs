@@ -254,7 +254,7 @@ mod tests {
             .find(|example| example.label == label)
             .expect("the form is documented");
         let database =
-            ParserDB::parse::<PostgreSqlDialect>(&example.sql).expect("the example parses");
+            ParserDB::parse(&PostgreSqlDialect {}, &example.sql).expect("the example parses");
         let built = Settings::default().deployment().expect("the defaults read");
         let request = Request {
             role: "app".into(),
@@ -287,7 +287,8 @@ mod tests {
 
     #[test]
     fn the_settled_rule_replaces_the_clauses_the_request_alone_answers() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE TABLE docs (id int, owner text);
             GRANT SELECT ON docs TO app;

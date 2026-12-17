@@ -85,7 +85,7 @@ fn App() -> Element {
 
     let built = use_memo(move || settings.read().deployment());
     let outcome = use_memo(move || {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&sql.read())
+        let database = ParserDB::parse(&PostgreSqlDialect {}, &sql.read())
             .map_err(|error| format!("reading the schema: {error}"))?;
         let built = built.read();
         let built = built.as_ref().map_err(Clone::clone)?;

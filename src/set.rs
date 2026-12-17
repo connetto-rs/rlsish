@@ -288,7 +288,8 @@ mod tests {
 
     #[test]
     fn watchers_group_by_the_settings_postgres_reads_on_its_own() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT NOT NULL, user_id TEXT NOT NULL, tenant TEXT NOT NULL);
              CREATE TABLE items (id INT PRIMARY KEY, team TEXT NOT NULL, owner TEXT NOT NULL);
