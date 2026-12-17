@@ -1850,7 +1850,7 @@ mod tests {
     const SELECT: Statement<'static> = Statement::Select { columns: &[] };
 
     fn database() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("the schema parses")
+        ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("the schema parses")
     }
 
     fn deployment() -> Deployment {
@@ -2008,7 +2008,8 @@ mod tests {
         let [members] = read_of(&listed, "members")[..] else {
             panic!("one read of members in {listed:?}");
         };
-        let without = ParserDB::parse::<PostgreSqlDialect>(
+        let without = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);",
         )
         .expect("the schema parses");
@@ -2027,7 +2028,8 @@ mod tests {
 
     #[test]
     fn a_read_names_and_resolves_its_table_as_postgresql_stores_it() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE SCHEMA Crm;
              CREATE TABLE Crm.Members (team TEXT, user_id TEXT);
@@ -2064,7 +2066,8 @@ mod tests {
 
     #[test]
     fn an_exists_or_in_filter_over_an_unguarded_table_is_described() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
@@ -2162,7 +2165,8 @@ mod tests {
         };
         assert!(concerns("alice"));
         assert!(!concerns("bob"));
-        let unguarded = ParserDB::parse::<PostgreSqlDialect>(
+        let unguarded = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
@@ -2181,7 +2185,8 @@ mod tests {
 
     #[test]
     fn a_term_follows_a_definer_helper_in_a_member_policy_and_keeps_the_rest_of_its_gate() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE ROLE keeper;
              CREATE TABLE organizations (id INT PRIMARY KEY, blocked BOOLEAN NOT NULL);
@@ -2244,7 +2249,8 @@ mod tests {
 
     #[test]
     fn a_term_reports_whether_its_member_policies_read_the_clock() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE blocks (team TEXT, expires_at TIMESTAMPTZ);
              CREATE TABLE teams (team TEXT);
@@ -2300,7 +2306,8 @@ mod tests {
 
     #[test]
     fn a_member_policy_left_out_of_the_relevance_and_reading_no_table_is_refused() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
@@ -2323,7 +2330,8 @@ mod tests {
 
     #[test]
     fn a_term_names_the_member_column_matched_against_the_request() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT, kind TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
@@ -2388,7 +2396,8 @@ mod tests {
 
     #[test]
     fn a_term_carries_the_member_table_policies_into_its_relevance() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE authenticated;
              CREATE ROLE bot;
              CREATE ROLE outsider;
@@ -2471,7 +2480,8 @@ mod tests {
 
     #[test]
     fn a_term_names_each_column_and_table_as_postgresql_stores_it() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE Team_Members (TeamId INTEGER, UserId TEXT, \"Kind\" TEXT,
                  PRIMARY KEY (TeamId, UserId));
@@ -2539,7 +2549,8 @@ mod tests {
 
     #[test]
     fn the_settings_a_table_depends_on_include_its_helpers_and_the_tables_it_reads() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE teams (id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
              CREATE TABLE items (id INT PRIMARY KEY, team TEXT NOT NULL, owner TEXT NOT NULL);
@@ -2624,7 +2635,7 @@ mod tests {
              ALTER TABLE top ENABLE ROW LEVEL SECURITY;
              CREATE POLICY helpers ON top USING (id IN (SELECT * FROM f{DEPTH}()));"
         );
-        let database = ParserDB::parse::<PostgreSqlDialect>(&schema).expect("the schema parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
         let chained = reads(
             &database,
             table(&database, &format!("t{DEPTH}")),
@@ -2642,7 +2653,8 @@ mod tests {
 
     #[test]
     fn a_definer_helper_reading_its_callers_table_reads_it_under_its_owners_policies() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE ROLE keeper;
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);

@@ -616,7 +616,8 @@ mod tests {
 
     #[test]
     fn a_gate_names_its_relation_and_row_as_postgresql_stores_them() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE SCHEMA Crm;
             CREATE TABLE Crm.Docs (Id INT PRIMARY KEY, OwnerId TEXT);
@@ -664,8 +665,10 @@ mod tests {
     #[test]
     fn a_residual_naming_a_schema_the_role_cannot_use_is_refused() {
         let schema = |grant: &str, policy: &str| {
-            ParserDB::parse::<PostgreSqlDialect>(&format!(
-                "CREATE ROLE app;
+            ParserDB::parse(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE ROLE app;
                 CREATE SCHEMA auth;
                 CREATE FUNCTION auth.uid() RETURNS TEXT LANGUAGE sql STABLE
                     AS 'SELECT current_setting(''app.user_id'', true)';
@@ -675,7 +678,8 @@ mod tests {
                 {grant}
                 ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
                 CREATE POLICY own ON profiles USING ({policy});"
-            ))
+                ),
+            )
             .expect("the schema parses")
         };
         for policy in [
@@ -713,7 +717,8 @@ mod tests {
 
     #[test]
     fn a_residual_names_what_the_policy_reached_under_the_creation_search_path() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE SCHEMA crm;
             SET search_path = crm;
@@ -778,15 +783,18 @@ mod tests {
     /// The residual of reading `docs`, gated by `policies`, as `role`, or
     /// why rlsish refuses it.
     fn residual_of_docs(policies: &str, role: &str) -> Result<Residual, Error> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE ROLE app;
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
             CREATE TABLE members (doc TEXT, member TEXT);
             GRANT SELECT ON docs, members TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             {policies}"
-        ))
+            ),
+        )
         .expect("the schema parses");
         let docs = database
             .tables()

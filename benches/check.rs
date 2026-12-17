@@ -185,6 +185,15 @@ fn request() -> (Deployment, Request) {
     (deployment, request)
 }
 
+/// Parses a form's schema with the measured role declared.
+fn database(schema: &str) -> ParserDB {
+    ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("CREATE ROLE {ROLE}; {schema}"),
+    )
+    .expect("the schema parses")
+}
+
 /// Measures each form against PostgreSQL.
 fn check(criterion: &mut Criterion) {
     let mut connection = connection();
@@ -214,9 +223,7 @@ fn check(criterion: &mut Criterion) {
             ))
             .expect("setting the request");
 
-        let database =
-            ParserDB::parse::<PostgreSqlDialect>(&format!("CREATE ROLE {ROLE}; {schema}"))
-                .expect("the schema parses");
+        let database = database(&schema);
         let table = database.tables().next().expect("the docs table");
         let statement = if form.insert {
             Statement::Insert {

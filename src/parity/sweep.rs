@@ -158,7 +158,7 @@ pub fn swept_schema(schema: &str) -> Result<String, ParityError> {
 
 /// `schema` as rlsish reads it.
 fn parsed(schema: &str) -> Result<ParserDB, ParityError> {
-    ParserDB::parse::<PostgreSqlDialect>(schema)
+    ParserDB::parse(&PostgreSqlDialect {}, schema)
         .map_err(|error| ParityError::Unread(error.to_string()))
 }
 

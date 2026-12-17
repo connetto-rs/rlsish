@@ -13,7 +13,8 @@ use rlsish::{Answer, Image, Judge, Request, Statement};
 use sql_traits::prelude::*;
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
 
-let database = ParserDB::parse::<PostgreSqlDialect>(
+let database = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE ROLE app;
      CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
      GRANT SELECT ON docs TO app;

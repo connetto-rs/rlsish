@@ -9,7 +9,7 @@ fn judged(
     use sql_traits::prelude::*;
     use sqlparser::ast::DataType;
 
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &format!(
         "CREATE ROLE app;
          CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, org INT);
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;

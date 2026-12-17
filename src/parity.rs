@@ -156,7 +156,7 @@ pub fn replay(
     connection: &mut PgConnection,
 ) -> Result<Replay, ParityError> {
     let probes: Vec<Probe> = probes.into_iter().collect();
-    let schema = match ParserDB::parse::<PostgreSqlDialect>(&case.schema) {
+    let schema = match ParserDB::parse(&PostgreSqlDialect {}, &case.schema) {
         Ok(schema) => schema,
         Err(error) => {
             let reason = error.to_string();
@@ -736,7 +736,7 @@ pub fn flips(
     deployment: &Deployment,
     connection: &mut PgConnection,
 ) -> Result<Flips, ParityError> {
-    let schema = match ParserDB::parse::<PostgreSqlDialect>(&case.schema) {
+    let schema = match ParserDB::parse(&PostgreSqlDialect {}, &case.schema) {
         Ok(schema) => schema,
         Err(error) => {
             return Ok(Flips {
@@ -972,7 +972,7 @@ pub struct SetComparison {
 /// PostgreSQL fails outside a statement under test.
 pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison, ParityError> {
     let mut comparison = SetComparison::default();
-    let Ok(schema) = ParserDB::parse::<PostgreSqlDialect>(&case.schema) else {
+    let Ok(schema) = ParserDB::parse(&PostgreSqlDialect {}, &case.schema) else {
         return Ok(comparison);
     };
     for declared in &case.config.tables {

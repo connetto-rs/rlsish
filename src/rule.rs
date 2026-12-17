@@ -233,7 +233,7 @@ mod tests {
     ";
 
     fn database() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("the schema parses")
+        ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("the schema parses")
     }
 
     fn deployment() -> Deployment {
@@ -315,7 +315,8 @@ mod tests {
 
     #[test]
     fn a_rule_names_the_columns_it_requires_to_match_the_request() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, team TEXT);
             GRANT SELECT ON docs TO app;
@@ -403,14 +404,17 @@ mod tests {
     /// Asserts a request's capability list settles the restrictive `cap` on
     /// an owner policy.
     fn a_stated_capability_list_settles(cap: &str) {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE ROLE app;
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
             GRANT SELECT ON docs TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
             CREATE POLICY cap ON docs AS RESTRICTIVE USING ({cap});"
-        ))
+            ),
+        )
         .expect("the schema parses");
         let deployment = Deployment::new(
             "app",
