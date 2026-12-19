@@ -96,16 +96,19 @@ impl Image {
     }
 
     /// The row as a composite literal over `columns` in order, as
-    /// `CAST($1 AS table)` reads it.
+    /// `CAST($1 AS table)` reads it, `NULL` at each position `None` holds.
     pub(crate) fn composite(
         &self,
-        columns: impl IntoIterator<Item = impl AsRef<str>>,
+        columns: impl IntoIterator<Item = Option<impl AsRef<str>>>,
     ) -> Result<String, Error> {
         let mut literal = String::from("(");
         for (position, column) in columns.into_iter().enumerate() {
             if position > 0 {
                 literal.push(',');
             }
+            let Some(column) = column else {
+                continue;
+            };
             let column = column.as_ref();
             let value = self
                 .value(column)

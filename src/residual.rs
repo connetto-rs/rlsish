@@ -234,17 +234,26 @@ fn rank(answer: &Answer) -> (u8, Option<&str>) {
 }
 
 impl ResidualGate {
-    /// `image` as the gate's statement binds it to `$1`.
+    /// `image` as the statement of a gate reading it binds it to `$1`, the
+    /// resulting row when `resulting` and else the existing row.
+    ///
+    /// A gate reading the resulting row computes each generated column from
+    /// the others, as PostgreSQL does on write, so `image` need not carry it.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MissingColumn`] when `image` lacks a column of `table`.
+    /// Returns [`Error::MissingColumn`] when `image` lacks a column of `table`
+    /// the gate reads from it.
     pub fn row<DB: DatabaseLike>(
         database: &DB,
         table: &DB::Table,
         image: &Image,
+        resulting: bool,
     ) -> Result<String, Error> {
-        image.composite(table.columns(database)?.map(ColumnLike::stored_column_name))
+        image.composite(table.columns(database)?.map(|column| {
+            (!resulting || column.generation_expression().is_none())
+                .then(|| column.stored_column_name())
+        }))
     }
 }
 
@@ -261,22 +270,16 @@ pub fn residual<DB: DatabaseLike>(
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Residual, Error> {
-    rendered(
-        database,
-        table,
-        statement,
-        role,
-        |predicate, relation, alias| {
-            Ok(format!(
-                "SELECT COALESCE(({predicate}), false) FROM (SELECT (CAST($1 AS {relation})).*) AS {alias}"
-            ))
-        },
-    )
+    rendered(database, table, statement, role, |predicate, row, alias| {
+        Ok(format!(
+            "SELECT COALESCE(({predicate}), false) FROM {row} AS {alias}"
+        ))
+    })
 }
 
 /// The policies `statement` on `table` runs when `role` acts, each clause's
-/// statement rendered by `render` from its predicate, the table's relation
-/// and the alias the predicate reads the row's columns under.
+/// statement rendered by `render` from its predicate, the row it reads as a
+/// `FROM` item and the alias the predicate reads the row's columns under.
 pub(crate) fn rendered<DB: DatabaseLike>(
     database: &DB,
     table: &DB::Table,
@@ -316,6 +319,12 @@ pub(crate) fn rendered<DB: DatabaseLike>(
             return Err(Error::UnusableSchema(schema));
         }
     }
+    let bound = format!("(SELECT (CAST($1 AS {relation})).*)");
+    let computed = if gates.iter().any(|gate| gate.row() != RowVersion::Existing) {
+        computed(database, table, role, &bound, &name)?
+    } else {
+        None
+    };
     let mut residual = Vec::with_capacity(gates.len());
     for gate in &gates {
         let raises = gate.failure() == GateFailure::Raise;
@@ -335,12 +344,17 @@ pub(crate) fn rendered<DB: DatabaseLike>(
         } else {
             leaves(&permissive, &restrictive)
         };
+        let resulting = gate.row() != RowVersion::Existing;
+        let row = match &computed {
+            Some(computed) if resulting => computed,
+            _ => &bound,
+        };
         let mut clauses = Vec::with_capacity(split.len());
         for clause in split {
-            clauses.push(render(clause, &relation, &name)?);
+            clauses.push(render(clause, row, &name)?);
         }
         residual.push(ResidualGate {
-            resulting: gate.row() != RowVersion::Existing,
+            resulting,
             raises,
             clauses,
             combination,
@@ -351,6 +365,39 @@ pub(crate) fn rendered<DB: DatabaseLike>(
         planning,
         gates: residual,
     })
+}
+
+/// The resulting row as the gates read it, `bound` with each generated
+/// column of `table` computed from the others under `alias` as PostgreSQL
+/// computes it on write, absent for a table generating none.
+///
+/// # Errors
+///
+/// Returns [`Error::UnusableSchema`] when a generation expression names a
+/// schema `role` holds no `USAGE` on, and an [`Error`] where [`qualified`]
+/// does.
+fn computed<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    role: &DB::Role,
+    bound: &str,
+    alias: &str,
+) -> Result<Option<String>, Error> {
+    let mut generates = false;
+    let mut columns = Vec::new();
+    for column in table.columns(database)? {
+        let name = quote_identifier(&column.stored_column_name());
+        let Some(expression) = column.generation_expression() else {
+            columns.push(name);
+            continue;
+        };
+        if let Some(schema) = unusable_schema(database, expression, role)? {
+            return Err(Error::UnusableSchema(schema));
+        }
+        generates = true;
+        columns.push(format!("{} AS {name}", qualified(database, expression)?));
+    }
+    Ok(generates.then(|| format!("(SELECT {} FROM {bound} AS {alias})", columns.join(", "))))
 }
 
 /// `EXPLAIN` of `statement` on `relation`, absent for one that scans no row.
@@ -657,9 +704,39 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(
-            ResidualGate::row(&database, docs, &row).expect("the row binds"),
+            ResidualGate::row(&database, docs, &row, false).expect("the row binds"),
             "(\"1\",\"app\")"
         );
+    }
+
+    #[test]
+    fn only_the_resulting_row_leaves_its_generated_columns_to_the_gate() {
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE notes (
+                id INT PRIMARY KEY,
+                title TEXT,
+                shout TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+                body TEXT
+            );",
+        )
+        .expect("the schema parses");
+        let notes = database.tables().next().expect("the table exists");
+        let row: Image = [
+            ("id".into(), Some("1".into())),
+            ("title".into(), Some("x".into())),
+            ("body".into(), None),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            ResidualGate::row(&database, notes, &row, true).expect("the row binds"),
+            "(\"1\",\"x\",,)"
+        );
+        assert!(matches!(
+            ResidualGate::row(&database, notes, &row, false),
+            Err(Error::MissingColumn(column)) if column == "shout"
+        ));
     }
 
     #[test]

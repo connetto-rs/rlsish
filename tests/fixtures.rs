@@ -12,14 +12,50 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use diesel::{connection::SimpleConnection, pg::PgConnection, prelude::*};
-use rlsish::parity::{ParityError, Probe, flips, replay, sets, sweep, swept_schema};
-use sql_traits::parity::{Case, Engine, fixtures, identifier};
+use diesel::{
+    connection::SimpleConnection,
+    pg::PgConnection,
+    prelude::*,
+    result::Error as DieselError,
+    sql_types::{Bool, Text},
+};
+use rlsish::{
+    Answer, Image, Residual, ResidualGate, Statement,
+    parity::{ParityError, Probe, flips, replay, sets, sweep, swept_schema},
+    residual,
+};
+use sql_traits::{
+    parity::{Case, Engine, fixtures, identifier},
+    prelude::*,
+};
+use sqlparser::dialect::PostgreSqlDialect;
 
 diesel::table! {
     pg_roles (rolname) {
         rolname -> Text,
     }
+}
+
+diesel::table! {
+    crm.notes (id) {
+        id -> Integer,
+        owner -> Text,
+        title -> Text,
+        shout -> Nullable<Text>,
+        body -> Nullable<Text>,
+    }
+}
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn set_config(name: Text, value: Text, local: Bool) -> Text;
+}
+
+/// A gate clause's answer.
+#[derive(QueryableByName)]
+struct Pass {
+    #[diesel(sql_type = Bool)]
+    passes: bool,
 }
 
 /// Held by the one database alive at a time, since roles are global to the
@@ -194,6 +230,140 @@ fn every_fixture_compiled_gates_agree_with_engine_and_postgres() {
     assert!(compiled > 0, "fixtures checked no compiled gates");
     assert!(fallback > 0, "fixtures exercised no fallback gates");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `crm.notes`, generating `shout` from `title` through a helper reached
+/// under the creation `search_path`, its updates checked by `check`.
+fn generating(check: &str) -> String {
+    format!(
+        "CREATE ROLE rlsish_writer;
+        CREATE SCHEMA crm;
+        SET search_path = crm;
+        CREATE FUNCTION loud(said TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+            AS 'SELECT upper(said)';
+        CREATE TABLE notes (
+            id INT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            title TEXT NOT NULL,
+            shout TEXT GENERATED ALWAYS AS (loud(title)) STORED,
+            body TEXT
+        );
+        GRANT USAGE ON SCHEMA crm TO rlsish_writer;
+        GRANT SELECT, UPDATE ON notes TO rlsish_writer;
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY readable ON notes FOR SELECT USING (true);
+        CREATE POLICY writable ON notes FOR UPDATE USING (true) WITH CHECK ({check});"
+    )
+}
+
+/// `body` run in a transaction acting as `rlsish_writer` with `app.user`
+/// set to `ann`, rolled back.
+fn as_writer<T>(
+    connection: &mut PgConnection,
+    body: impl FnOnce(&mut PgConnection) -> Result<T, DieselError>,
+) -> Result<T, DieselError> {
+    connection.batch_execute("BEGIN; SET LOCAL ROLE rlsish_writer")?;
+    let answer = diesel::select(set_config("app.user", "ann", true))
+        .get_result::<String>(connection)
+        .and_then(|_| body(connection));
+    connection.batch_execute("ROLLBACK")?;
+    answer
+}
+
+#[test]
+#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
+fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
+    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
+    for check in ["shout = 'X'", "owner = current_setting('app.user')"] {
+        let schema = generating(check);
+        let database = Database::create(
+            &url,
+            check,
+            &schema,
+            "INSERT INTO crm.notes (id, owner, title, body) VALUES (1, 'ann', 'x', 'kept')",
+        );
+        let parsed = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
+        let table = parsed.tables().next().expect("the table exists");
+        let residual = residual(
+            &parsed,
+            table,
+            Statement::Update {
+                reads: &["id"],
+                sets: &["title"],
+            },
+            "rlsish_writer",
+        )
+        .expect("the residual");
+        let Residual::Gates { planning, gates } = &residual else {
+            panic!("{check}: the policies gate the update in {residual:?}");
+        };
+        let image = |title: &str, shout: Option<&str>| -> Image {
+            [
+                ("id", Some("1")),
+                ("owner", Some("ann")),
+                ("title", Some(title)),
+                ("body", Some("kept")),
+            ]
+            .into_iter()
+            .chain(shout.map(|shout| ("shout", Some(shout))))
+            .map(|(column, value)| (column.to_owned(), value.map(str::to_owned)))
+            .collect()
+        };
+        let existing = ResidualGate::row(&parsed, table, &image("x", Some("X")), false)
+            .expect("the row binds");
+        // A fresh session runs under the default `search_path`.
+        let mut session = session(&database.address).expect("connecting");
+        for title in ["x", "y"] {
+            let resulting = ResidualGate::row(&parsed, table, &image(title, None), true)
+                .expect("the row binds");
+            let answers = as_writer(&mut session, |session| {
+                if let Some(planning) = planning {
+                    session.batch_execute(planning)?;
+                }
+                gates
+                    .iter()
+                    .map(|gate| {
+                        let row = if gate.resulting {
+                            &resulting
+                        } else {
+                            &existing
+                        };
+                        gate.clauses
+                            .iter()
+                            .map(|clause| {
+                                // The clause is SQL rlsish renders from the schema at runtime.
+                                diesel::sql_query(format!("SELECT ({clause}) AS passes"))
+                                    .bind::<Text, _>(row)
+                                    .get_result::<Pass>(session)
+                                    .map(|pass| Ok(pass.passes))
+                            })
+                            .collect::<Result<Vec<Result<bool, String>>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_else(|error| panic!("{check} setting {title}: {error}"));
+            let written = as_writer(&mut session, |session| {
+                diesel::update(notes::table.filter(notes::id.eq(1)))
+                    .set(notes::title.eq(title))
+                    .execute(session)
+            });
+            let expected = match written {
+                Ok(1) => Answer::Allowed,
+                Err(DieselError::DatabaseError(_, information)) => Answer::Raised(
+                    information
+                        .sqlstate()
+                        .map(|state| state.as_str().to_owned())
+                        .expect("PostgreSQL names the SQLSTATE"),
+                ),
+                other => panic!("{check} setting {title}: the update answered {other:?}"),
+            };
+            assert_eq!(
+                residual.answer(Ok(()), &answers),
+                expected,
+                "{check} setting {title}"
+            );
+        }
+    }
 }
 
 #[test]

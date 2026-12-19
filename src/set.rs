@@ -198,57 +198,51 @@ pub fn set_residual<DB: DatabaseLike>(
         Some(shared) => written.difference(shared).cloned().collect(),
         None => Vec::new(),
     };
-    let residual = rendered(
-        database,
-        table,
-        statement,
-        role,
-        |predicate, relation, alias| {
-            let mut predicate = parse(&predicate)?;
-            let mut failure = None;
-            let _ = walk_expressions_mut(&mut predicate, |expression| {
-                let Some(SettingRead::Named(name)) = setting_read(expression) else {
-                    return ControlFlow::Continue(());
-                };
-                let Some(position) = columns
-                    .iter()
-                    .position(|column| column.eq_ignore_ascii_case(name))
-                else {
-                    return ControlFlow::Continue(());
-                };
-                match parse(&format!(
-                    "COALESCE({WATCHERS}.{}, {expression})",
-                    column(position)
-                )) {
-                    Ok(read) => {
-                        *expression = read;
-                        ControlFlow::Continue(())
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        ControlFlow::Break(())
-                    }
+    let residual = rendered(database, table, statement, role, |predicate, row, alias| {
+        let mut predicate = parse(&predicate)?;
+        let mut failure = None;
+        let _ = walk_expressions_mut(&mut predicate, |expression| {
+            let Some(SettingRead::Named(name)) = setting_read(expression) else {
+                return ControlFlow::Continue(());
+            };
+            let Some(position) = columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+            else {
+                return ControlFlow::Continue(());
+            };
+            match parse(&format!(
+                "COALESCE({WATCHERS}.{}, {expression})",
+                column(position)
+            )) {
+                Ok(read) => {
+                    *expression = read;
+                    ControlFlow::Continue(())
                 }
-            });
-            if let Some(error) = failure {
-                return Err(error);
+                Err(error) => {
+                    failure = Some(error);
+                    ControlFlow::Break(())
+                }
             }
-            let mut arrays = vec![String::from("CAST($2 AS text[])")];
-            let mut names = vec![String::from("\"rlsish watcher\"")];
-            for (position, _) in columns.iter().enumerate() {
-                arrays.push(format!("CAST(${} AS text[])", position + 3));
-                names.push(column(position));
-            }
-            Ok(format!(
-                "SELECT COALESCE(({predicate}), false) AS passes \
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let mut arrays = vec![String::from("CAST($2 AS text[])")];
+        let mut names = vec![String::from("\"rlsish watcher\"")];
+        for (position, _) in columns.iter().enumerate() {
+            arrays.push(format!("CAST(${} AS text[])", position + 3));
+            names.push(column(position));
+        }
+        Ok(format!(
+            "SELECT COALESCE(({predicate}), false) AS passes \
                  FROM unnest({}) WITH ORDINALITY AS {WATCHERS}({}, \"rlsish position\") \
-                 CROSS JOIN (SELECT (CAST($1 AS {relation})).*) AS {alias} \
+                 CROSS JOIN {row} AS {alias} \
                  ORDER BY {WATCHERS}.\"rlsish position\"",
-                arrays.join(", "),
-                names.join(", ")
-            ))
-        },
-    )?;
+            arrays.join(", "),
+            names.join(", ")
+        ))
+    })?;
     Ok(match residual {
         Residual::Exempt => SetResidual::Exempt,
         Residual::Raised(sqlstate) => SetResidual::Raised(sqlstate),
