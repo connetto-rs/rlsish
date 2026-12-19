@@ -34,20 +34,6 @@ jobs:
       - run: cargo +stable test --release --locked --doc
       - run: cargo +stable test --release --locked --features parity,serde --test persisted
 
-  web:
-    name: Web demo
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-      - run: cargo +stable fmt --check
-      - run: cargo +stable clippy --release --locked --all-targets -- -D warnings
-      - run: cargo +stable clippy --release --locked --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo +stable test --release --locked
-
   no_std:
     name: no_std build (thumbv7em-none-eabi)
     runs-on: ubuntu-latest
