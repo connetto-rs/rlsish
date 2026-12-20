@@ -299,7 +299,7 @@ fn held(
     let mut held = Vec::new();
     for (ctid, row) in stored(connection, relation, columns)? {
         let image = image(connection, relation, columns, &row)?;
-        let literal = ResidualGate::row(database, table, &image, false)?;
+        let literal = ResidualGate::row(database, table, &image, None)?;
         held.push(Held {
             ctid,
             row,

@@ -602,14 +602,14 @@ impl Run<'_, '_> {
             Err(error) => return Ok(Verdict::Failed(error.to_string())),
         };
         let residual = crate::residual(self.schema, table, statement, &caller.role)?;
-        let literal = |image: Option<&Image>, resulting| {
+        let literal = |image: Option<&Image>, written| {
             image
-                .map(|image| ResidualGate::row(self.schema, table, image, resulting))
+                .map(|image| ResidualGate::row(self.schema, table, image, written))
                 .transpose()
         };
         let rows = [
-            literal(existing.as_ref(), false)?,
-            literal(resulting.as_ref(), true)?,
+            literal(existing.as_ref(), None)?,
+            literal(resulting.as_ref(), Some(statement))?,
         ];
         let Some(Answered {
             answer: postgres,
@@ -1024,7 +1024,7 @@ pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison,
                     &schema,
                     table,
                     &image(connection, &relation, &columns, row)?,
-                    false,
+                    None,
                 )?;
                 let rows = [Some(literal.clone()), None];
                 let mut alone = Vec::with_capacity(requests.len());

@@ -46,6 +46,17 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    crm.tickets (id) {
+        id -> BigInt,
+        owner -> Text,
+        title -> Text,
+        shout -> Nullable<Text>,
+        body -> Nullable<Text>,
+        day -> Date,
+    }
+}
+
 #[diesel::declare_sql_function]
 extern "SQL" {
     fn set_config(name: Text, value: Text, local: Bool) -> Text;
@@ -270,6 +281,135 @@ fn as_writer<T>(
     answer
 }
 
+/// What PostgreSQL answers for `residual` acting as `rlsish_writer`, the
+/// existing and the resulting row bound as `rows`.
+fn gated(
+    session: &mut PgConnection,
+    residual: &Residual,
+    rows: [Option<&str>; 2],
+) -> Result<Answer, DieselError> {
+    let Residual::Gates { planning, gates } = residual else {
+        return Ok(residual.answer(Ok(()), &[]));
+    };
+    let answers = as_writer(session, |session| {
+        if let Some(planning) = planning {
+            session.batch_execute(planning)?;
+        }
+        gates
+            .iter()
+            .map(|gate| {
+                let row = rows[usize::from(gate.resulting)].expect("the gate's row is bound");
+                gate.clauses
+                    .iter()
+                    .map(|clause| {
+                        // The clause is SQL rlsish renders from the schema at runtime.
+                        diesel::sql_query(format!("SELECT ({clause}) AS passes"))
+                            .bind::<Text, _>(row)
+                            .get_result::<Pass>(session)
+                            .map(|pass| Ok(pass.passes))
+                    })
+                    .collect::<Result<Vec<Result<bool, String>>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(residual.answer(Ok(()), &answers))
+}
+
+/// What a write PostgreSQL ran as the acting role answered.
+fn outcome(written: Result<usize, DieselError>) -> Answer {
+    match written {
+        Ok(1) => Answer::Allowed,
+        Err(DieselError::DatabaseError(_, information)) => Answer::Raised(
+            information
+                .sqlstate()
+                .map(|state| state.as_str().to_owned())
+                .expect("PostgreSQL names the SQLSTATE"),
+        ),
+        other => panic!("the write answered {other:?}"),
+    }
+}
+
+/// `crm.tickets`, whose omitted columns take an identity, a default from a
+/// helper reached under the creation `search_path`, a constant default, a
+/// generated value over it and a default cast to its column's type, its
+/// inserts checked by `check`.
+fn defaulting(check: &str) -> String {
+    format!(
+        "CREATE ROLE rlsish_writer;
+        CREATE SCHEMA crm;
+        SET search_path = crm;
+        CREATE FUNCTION loud(said TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+            AS 'SELECT upper(said)';
+        CREATE FUNCTION caller() RETURNS TEXT LANGUAGE sql STABLE
+            AS 'SELECT current_setting(''app.user'')';
+        CREATE TABLE tickets (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            owner TEXT NOT NULL DEFAULT caller(),
+            title TEXT NOT NULL DEFAULT 'untitled',
+            shout TEXT GENERATED ALWAYS AS (loud(title)) STORED,
+            body TEXT,
+            day DATE NOT NULL DEFAULT now()
+        );
+        GRANT USAGE ON SCHEMA crm TO rlsish_writer;
+        GRANT SELECT, INSERT ON tickets TO rlsish_writer;
+        ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY readable ON tickets FOR SELECT USING (true);
+        CREATE POLICY writable ON tickets FOR INSERT WITH CHECK ({check});"
+    )
+}
+
+#[test]
+#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
+fn an_insert_is_gated_on_the_defaults_postgresql_fills() {
+    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
+    for check in [
+        "owner = current_setting('app.user')",
+        "shout = 'UNTITLED'",
+        "day = current_date",
+    ] {
+        let schema = defaulting(check);
+        let database = Database::create(&url, check, &schema, "");
+        let parsed = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
+        let table = parsed.tables().next().expect("the table exists");
+        // A fresh session runs under the default `search_path`.
+        let mut session = session(&database.address).expect("connecting");
+        for title in [None, Some("x")] {
+            let columns: &[&str] = if title.is_some() {
+                &["title", "body"]
+            } else {
+                &["body"]
+            };
+            let residual = residual(
+                &parsed,
+                table,
+                Statement::Insert { columns },
+                "rlsish_writer",
+            )
+            .expect("the residual");
+            let image: Image = title
+                .map(|title| ("title", title))
+                .into_iter()
+                .chain([("body", "kept")])
+                .map(|(column, value)| (column.to_owned(), Some(value.to_owned())))
+                .collect();
+            let resulting =
+                ResidualGate::row(&parsed, table, &image, Some(Statement::Insert { columns }))
+                    .expect("the row binds");
+            let answer = gated(&mut session, &residual, [None, Some(&resulting)])
+                .unwrap_or_else(|error| panic!("{check} titled {title:?}: {error}"));
+            let written = as_writer(&mut session, |session| match title {
+                Some(title) => diesel::insert_into(tickets::table)
+                    .values((tickets::title.eq(title), tickets::body.eq("kept")))
+                    .execute(session),
+                None => diesel::insert_into(tickets::table)
+                    .values(tickets::body.eq("kept"))
+                    .execute(session),
+            });
+            assert_eq!(answer, outcome(written), "{check} titled {title:?}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
@@ -284,19 +424,15 @@ fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
         );
         let parsed = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
         let table = parsed.tables().next().expect("the table exists");
-        let residual = residual(
-            &parsed,
-            table,
-            Statement::Update {
-                reads: &["id"],
-                sets: &["title"],
-            },
-            "rlsish_writer",
-        )
-        .expect("the residual");
-        let Residual::Gates { planning, gates } = &residual else {
-            panic!("{check}: the policies gate the update in {residual:?}");
+        let update = Statement::Update {
+            reads: &["id"],
+            sets: &["title"],
         };
+        let residual = residual(&parsed, table, update, "rlsish_writer").expect("the residual");
+        assert!(
+            matches!(residual, Residual::Gates { .. }),
+            "{check}: the policies gate the update in {residual:?}"
+        );
         let image = |title: &str, shout: Option<&str>| -> Image {
             [
                 ("id", Some("1")),
@@ -309,59 +445,21 @@ fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
             .map(|(column, value)| (column.to_owned(), value.map(str::to_owned)))
             .collect()
         };
-        let existing = ResidualGate::row(&parsed, table, &image("x", Some("X")), false)
-            .expect("the row binds");
+        let existing =
+            ResidualGate::row(&parsed, table, &image("x", Some("X")), None).expect("the row binds");
         // A fresh session runs under the default `search_path`.
         let mut session = session(&database.address).expect("connecting");
         for title in ["x", "y"] {
-            let resulting = ResidualGate::row(&parsed, table, &image(title, None), true)
+            let resulting = ResidualGate::row(&parsed, table, &image(title, None), Some(update))
                 .expect("the row binds");
-            let answers = as_writer(&mut session, |session| {
-                if let Some(planning) = planning {
-                    session.batch_execute(planning)?;
-                }
-                gates
-                    .iter()
-                    .map(|gate| {
-                        let row = if gate.resulting {
-                            &resulting
-                        } else {
-                            &existing
-                        };
-                        gate.clauses
-                            .iter()
-                            .map(|clause| {
-                                // The clause is SQL rlsish renders from the schema at runtime.
-                                diesel::sql_query(format!("SELECT ({clause}) AS passes"))
-                                    .bind::<Text, _>(row)
-                                    .get_result::<Pass>(session)
-                                    .map(|pass| Ok(pass.passes))
-                            })
-                            .collect::<Result<Vec<Result<bool, String>>, _>>()
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_else(|error| panic!("{check} setting {title}: {error}"));
+            let answer = gated(&mut session, &residual, [Some(&existing), Some(&resulting)])
+                .unwrap_or_else(|error| panic!("{check} setting {title}: {error}"));
             let written = as_writer(&mut session, |session| {
                 diesel::update(notes::table.filter(notes::id.eq(1)))
                     .set(notes::title.eq(title))
                     .execute(session)
             });
-            let expected = match written {
-                Ok(1) => Answer::Allowed,
-                Err(DieselError::DatabaseError(_, information)) => Answer::Raised(
-                    information
-                        .sqlstate()
-                        .map(|state| state.as_str().to_owned())
-                        .expect("PostgreSQL names the SQLSTATE"),
-                ),
-                other => panic!("{check} setting {title}: the update answered {other:?}"),
-            };
-            assert_eq!(
-                residual.answer(Ok(()), &answers),
-                expected,
-                "{check} setting {title}"
-            );
+            assert_eq!(answer, outcome(written), "{check} setting {title}");
         }
     }
 }
