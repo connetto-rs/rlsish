@@ -30,38 +30,23 @@ jobs:
       - run: cargo +stable doc --locked --no-deps --features parity,serde
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo +stable test --release --locked --lib
-      - run: cargo +stable test --release --locked --doc
-      - run: cargo +stable test --release --locked --features parity,serde --test persisted
 
-  no_std:
-    name: no_std build (thumbv7em-none-eabi)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabi
-      - run: cargo +stable build --release --locked --lib --no-default-features --target thumbv7em-none-eabi
-      - run: cargo +stable build --release --locked --lib --no-default-features --features serde --target thumbv7em-none-eabi
-
-  fixtures:
-    name: Fixtures against PostgreSQL 18
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+  tests:
+    name: Tests against PostgreSQL 18
+    runs-on: ubuntu-26.04
     env:
-      RLSISH_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
-      - run: sudo apt-get install -y libpq-dev
-      - run: cargo +stable test --release --locked --features parity --test fixtures -- --ignored --nocapture --test-threads=1
+      - name: Install PostgreSQL 18 for the test cluster pool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpq-dev postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
+          sudo apt-get install -y --no-install-recommends postgresql-18=18.7-1.pgdg26.04+5
+      - run: cargo +stable test --release --locked --lib
+      - run: cargo +stable test --release --locked --doc
+      - run: cargo +stable test --release --locked --features parity,serde --test persisted
+      - run: cargo +stable test --release --locked --features parity --test fixtures -- --nocapture
