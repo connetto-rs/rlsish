@@ -8,18 +8,22 @@ Rust crate answering in memory the subset of RLS access rules directly from load
 ```rust
 use std::collections::BTreeMap;
 
+use pg_diesel::test_support::Pool;
 use rlsish::{Answer, Image, Judge, Request, Statement};
 use sql_traits::prelude::*;
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+use sqlparser::ast::DataType;
 
-let database = ParserDB::parse(
-    &PostgreSqlDialect {},
+let pool = Pool::from_env(std::env::temp_dir())?;
+let lease = pool.lease()?;
+let docs_database = lease.create_database()?;
+docs_database.apply(
     "CREATE ROLE app;
      CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
      GRANT SELECT ON docs TO app;
      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
      CREATE POLICY own ON docs USING (owner = current_setting('app.user_id'));",
 )?;
+let database = docs_database.read(["public"])?;
 let deployment = Deployment::new(
     "app",
     ["app"],

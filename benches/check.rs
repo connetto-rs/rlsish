@@ -1,4 +1,5 @@
-//! Row policy benchmarks against PostgreSQL through `RLSISH_DATABASE_URL`.
+//! Row policy benchmarks against PostgreSQL 18 on a cluster leased from the
+//! `pg_diesel` test pool.
 
 extern crate alloc;
 
@@ -9,9 +10,14 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use diesel::{
     connection::SimpleConnection, pg::PgConnection, prelude::*, result::Error as DieselError,
 };
+use pg_diesel::{
+    PgDieselDatabase,
+    database::PgDieselDatabaseBuilder,
+    test_support::{Lease, Pool, TestDatabase},
+};
 use rlsish::{Answer, Image, Judge, Request, Statement};
 use sql_traits::prelude::*;
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+use sqlparser::ast::DataType;
 
 const ROLE: &str = "rlsish_bench_app";
 const ROWS: i32 = 10_000;
@@ -140,26 +146,21 @@ fn postgres(connection: &mut PgConnection, form: &Form, identifier: i32) -> Answ
     }
 }
 
-/// Creates the benchmark database.
-fn connection() -> PgConnection {
-    let database_url = std::env::var("RLSISH_DATABASE_URL")
-        .expect("RLSISH_DATABASE_URL names a PostgreSQL superuser");
-    let mut admin = PgConnection::establish(&database_url).expect("connecting to the cluster");
-    for statement in [
-        "DROP DATABASE IF EXISTS rlsish_bench WITH (FORCE)".to_owned(),
-        "CREATE DATABASE rlsish_bench".to_owned(),
-        format!(
-            "DO $$ BEGIN CREATE ROLE {ROLE}; EXCEPTION WHEN duplicate_object THEN NULL; END $$"
-        ),
-    ] {
-        admin
-            .batch_execute(&statement)
-            .expect("creating the database");
-    }
-    let (cluster, _) = database_url
-        .rsplit_once('/')
-        .expect("the URL names a database");
-    PgConnection::establish(&format!("{cluster}/rlsish_bench")).expect("connecting to the database")
+/// A cluster leased from the test pool for the whole run.
+fn lease() -> Lease {
+    Pool::from_env(env!("CARGO_TARGET_TMPDIR"))
+        .expect("the test pool configures")
+        .lease()
+        .expect("a cluster comes free")
+}
+
+/// A connection to `database`, holding the measured role.
+fn connection(database: &TestDatabase<'_>) -> PgConnection {
+    let mut connection = database.connect().expect("connecting to the database");
+    connection
+        .batch_execute(&format!("CREATE ROLE {ROLE}"))
+        .expect("creating the role");
+    connection
 }
 
 /// Declares the benchmark request.
@@ -185,18 +186,22 @@ fn request() -> (Deployment, Request) {
     (deployment, request)
 }
 
-/// Parses a form's schema with the measured role declared.
-fn database(schema: &str) -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
-        &format!("CREATE ROLE {ROLE}; {schema}"),
+/// The `public` schema of the database `name` that `connection` reaches.
+fn catalog(connection: &mut PgConnection, name: &str) -> PgDieselDatabase {
+    PgDieselDatabase::try_from(
+        PgDieselDatabaseBuilder::default()
+            .connection(connection)
+            .catalog(name)
+            .schema("public"),
     )
-    .expect("the schema parses")
+    .expect("the catalog reads")
 }
 
 /// Measures each form against PostgreSQL.
 fn check(criterion: &mut Criterion) {
-    let mut connection = connection();
+    let lease = lease();
+    let bench_database = lease.create_database().expect("the database is created");
+    let mut connection = connection(&bench_database);
     let (deployment, request) = request();
     for form in FORMS {
         connection
@@ -217,13 +222,13 @@ fn check(criterion: &mut Criterion) {
                 ))
                 .expect("seeding the rows");
         }
+        let database = catalog(&mut connection, bench_database.name());
         connection
             .batch_execute(&format!(
                 "SET ROLE {ROLE}; SET app.user_id = 'alice'; SET app.orgs = '1,2';"
             ))
             .expect("setting the request");
 
-        let database = database(&schema);
         let table = database.tables().next().expect("the docs table");
         let statement = if form.insert {
             Statement::Insert {
