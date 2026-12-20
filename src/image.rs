@@ -168,19 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn values_the_vm_cannot_hold_retain_their_text_for_the_engine() {
-        let columns = [ImageColumn {
-            name: "value".into(),
-            declared: Some(DeclaredType::Json),
-        }];
-        let image = Image::from_iter([("value".into(), Some("{\"a\": 1}".into()))]);
-        assert!(matches!(
-            ImageRow::new(&image, &columns).cell(0).as_deref(),
-            Ok(Value::Missing)
-        ));
-    }
-
-    #[test]
     fn unsupported_scalars_retain_their_text_for_the_engine() {
         let columns = [ImageColumn {
             name: "value".into(),

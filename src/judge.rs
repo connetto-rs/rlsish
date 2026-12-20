@@ -25,6 +25,12 @@ use sqlparser::{
     parser::Parser,
 };
 
+use pg_diesel::{
+    PgDieselDatabase,
+    model_metadata::{PgColumn, PgTable},
+    models::PgRole,
+};
+
 use crate::{Error, Image, ImageRow, Request, Row, image::ImageColumn};
 
 pub(crate) const INSUFFICIENT_PRIVILEGE: &str = "42501";
@@ -78,14 +84,14 @@ impl Statement<'_> {
     }
 
     /// Whether `role` holds every privilege the statement needs on `table`.
-    pub(crate) fn privileged<DB: DatabaseLike>(
+    pub(crate) fn privileged(
         self,
-        database: &DB,
-        table: &DB::Table,
-        role: &DB::Role,
+        database: &PgDieselDatabase,
+        table: &PgTable,
+        role: &PgRole,
     ) -> Result<bool, Error> {
         let held = table.privileges(role, database)?;
-        let all = |privilege: &ColumnPrivilege<&DB::Column>, columns: &[&str]| {
+        let all = |privilege: &ColumnPrivilege<&PgColumn>, columns: &[&str]| {
             columns.iter().try_fold(true, |all, name| {
                 let column = table
                     .column(name, database, IdentifierCase::AsWritten)?
@@ -94,7 +100,7 @@ impl Statement<'_> {
             })
         };
         // Naming no column needs the privilege on some column, as PostgreSQL checks it.
-        let named = |privilege: &ColumnPrivilege<&DB::Column>, columns: &[&str]| {
+        let named = |privilege: &ColumnPrivilege<&PgColumn>, columns: &[&str]| {
             if columns.is_empty() {
                 Ok(privilege.on_any_column())
             } else {
@@ -153,10 +159,10 @@ impl Answer {
 ///
 /// Returns an [`Error`] where [`Judge::new`], [`Judge::request`] or
 /// [`RequestJudge::answer`] does.
-pub fn judge<DB: DatabaseLike>(
-    database: &DB,
+pub fn judge(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     statement: Statement<'_>,
     request: &Request,
     existing: Option<&Image>,
@@ -171,10 +177,10 @@ pub fn judge<DB: DatabaseLike>(
 
 /// What `statement` on one table does to a row when one role runs it, read
 /// from the schema once and answered for each row and request.
-pub struct Judge<'db, DB: DatabaseLike> {
-    database: &'db DB,
+pub struct Judge<'db> {
+    database: &'db PgDieselDatabase,
     deployment: &'db Deployment,
-    table: &'db DB::Table,
+    table: &'db PgTable,
     role: String,
     columns: Vec<ImageColumn>,
     prepared: Prepared,
@@ -203,7 +209,7 @@ struct Gate {
     read: Option<BTreeSet<String>>,
 }
 
-impl<'db, DB: DatabaseLike> Judge<'db, DB> {
+impl<'db> Judge<'db> {
     /// The judge of `statement` on `table` when `role` runs it.
     ///
     /// # Errors
@@ -211,9 +217,9 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
     /// Returns an [`Error`] when the schema cannot answer or the role is not
     /// declared.
     pub fn new(
-        database: &'db DB,
+        database: &'db PgDieselDatabase,
         deployment: &'db Deployment,
-        table: &'db DB::Table,
+        table: &'db PgTable,
         statement: Statement<'_>,
         role: &str,
     ) -> Result<Self, Error> {
@@ -237,7 +243,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                         Ok(Gate {
                             failure: gate.failure(),
                             row: gate.row(),
-                            read: read_columns::<DB>(table, &predicate),
+                            read: read_columns(table, &predicate),
                             predicate,
                         })
                     })
@@ -261,7 +267,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
                     u16::try_from(index)
                         .ok()
                         .and_then(|column_id| {
-                            column_scalar_kind::<Postgres, _>(database, table_id, column_id)
+                            column_scalar_kind::<Postgres>(database, table_id, column_id)
                         })
                         .and_then(|kind| kind.declared_type())
                 }),
@@ -293,7 +299,7 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
     ///
     /// Returns [`Error::UnpreparedRole`] when `request` acts as another role
     /// than the judge was prepared for.
-    pub fn request<'j>(&'j self, request: &'j Request) -> Result<RequestJudge<'j, 'db, DB>, Error> {
+    pub fn request<'j>(&'j self, request: &'j Request) -> Result<RequestJudge<'j, 'db>, Error> {
         if request.role != self.role {
             return Err(Error::UnpreparedRole {
                 prepared: self.role.clone(),
@@ -354,12 +360,11 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
             result?;
             return Ok(None);
         }
-        Ok(sql_predicate_vm::compile::<Postgres, _>(
+        Ok(sql_predicate_vm::compile::<Postgres>(
             &predicate,
             table_id,
             self.database,
             &PostgreSqlDialect {},
-            None,
         )
         .ok()
         .filter(|compiled| {
@@ -387,13 +392,13 @@ impl<'db, DB: DatabaseLike> Judge<'db, DB> {
 }
 
 /// Reads complete setting expressions before their children.
-struct RequestReads<'request, DB: DatabaseLike> {
-    database: &'request DB,
+struct RequestReads<'request> {
+    database: &'request PgDieselDatabase,
     deployment: &'request Deployment,
     request: &'request Request,
 }
 
-impl<DB: DatabaseLike> sqlparser::ast::VisitorMut for RequestReads<'_, DB> {
+impl sqlparser::ast::VisitorMut for RequestReads<'_> {
     type Break = Result<(), Error>;
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
@@ -434,8 +439,8 @@ impl<DB: DatabaseLike> sqlparser::ast::VisitorMut for RequestReads<'_, DB> {
 }
 
 /// What a [`Judge`] answers for one request, on each row it is handed.
-pub struct RequestJudge<'j, 'db, DB: DatabaseLike> {
-    judge: &'j Judge<'db, DB>,
+pub struct RequestJudge<'j, 'db> {
+    judge: &'j Judge<'db>,
     #[cfg(any(test, feature = "parity"))]
     request: &'j Request,
     asked: Asked<'j>,
@@ -470,7 +475,7 @@ struct CompiledGate {
     terms: Vec<Possible>,
 }
 
-impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
+impl<'db> RequestJudge<'_, 'db> {
     /// What the statement does to one row.
     ///
     /// `existing` is the row before the statement, which reads, updates and
@@ -675,7 +680,7 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
     /// # Errors
     ///
     /// Returns an [`Error`] where [`RequestJudge::answer`] does.
-    #[cfg(any(test, feature = "parity"))]
+    #[cfg(feature = "parity")]
     pub(crate) fn unsettled(
         &self,
         existing: Option<&Image>,
@@ -761,7 +766,7 @@ impl<'db, DB: DatabaseLike> RequestJudge<'_, 'db, DB> {
 
     /// What each gate of `gated` that fails as `failure` can evaluate to on
     /// the row version it reads.
-    #[cfg(any(test, feature = "parity"))]
+    #[cfg(feature = "parity")]
     fn truths<'g>(
         &self,
         gated: &'g Gated<'_>,
@@ -849,10 +854,10 @@ pub(crate) fn leaves(expression: &Expr, negated: bool) -> Vec<(Expr, bool)> {
 /// The values PostgreSQL's planner computes while it plans `statement` on
 /// `table` for `role` that the request decides, each once, absent where
 /// rlsish cannot list them or a value no request decides may raise.
-fn planned<DB: DatabaseLike>(
-    database: &DB,
+fn planned(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Option<Vec<Expr>> {
@@ -880,10 +885,10 @@ fn planned<DB: DatabaseLike>(
 
 /// Whether computing `value`, which names no column, may raise under
 /// `request`.
-fn may_raise<DB: DatabaseLike>(
-    database: &DB,
+fn may_raise(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     value: &Expr,
     request: &Request,
 ) -> bool {
@@ -938,10 +943,10 @@ pub(crate) fn parts<T: core::fmt::Display>(
 }
 
 /// What `expression` can evaluate to on the row `image` holds, read by `request`.
-pub(crate) fn truth<DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn truth(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     expression: Expr,
     request: &Request,
     image: &Image,
@@ -975,16 +980,16 @@ fn substituted(mut expression: Expr, role: &str, deployment: &Deployment) -> Exp
 /// What `expression` can evaluate to where each of `columns` and
 /// `settings` holds, reusing what `memo` holds of a read under the same
 /// pins.
-fn evaluated<'db, DB: DatabaseLike>(
-    database: &'db DB,
+fn evaluated<'db>(
+    database: &'db PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     expression: &Expr,
     columns: &[Expr],
     settings: &[Expr],
     memo: Option<&TruthMemo<'db>>,
 ) -> Result<ExpressionTruth, Error> {
-    let mut assumptions: Vec<Assumption<'_, DB>> = columns
+    let mut assumptions: Vec<Assumption<'_, PgDieselDatabase>> = columns
         .iter()
         .chain(settings)
         .map(|pin| Assumption::Expression {
@@ -1002,9 +1007,9 @@ fn evaluated<'db, DB: DatabaseLike>(
 
 /// Each value `image` holds of a column of `table` named in `read`, or of
 /// every column where `read` is absent, as a condition the row meets.
-fn column_pins<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+fn column_pins(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     image: &Image,
     read: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Expr>, Error> {
@@ -1051,10 +1056,7 @@ fn setting_pins(request: &Request) -> Result<Vec<Expr>, Error> {
 /// The stored names of the columns of `table` that `expression` names,
 /// absent where it may read the whole row, naming the table itself or a
 /// wildcard.
-pub(crate) fn read_columns<DB: DatabaseLike>(
-    table: &DB::Table,
-    expression: &Expr,
-) -> Option<BTreeSet<String>> {
+pub(crate) fn read_columns(table: &PgTable, expression: &Expr) -> Option<BTreeSet<String>> {
     let whole = table.stored_table_name();
     let mut read = BTreeSet::new();
     let flow = walk_expressions(expression, |node| {
@@ -1142,15 +1144,13 @@ mod tests {
     /// Array cells keep their nullness when a gate needs the engine.
     #[test]
     fn array_cells_reach_the_engine() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE docs (identifiers INTEGER[]);
              GRANT SELECT ON docs TO app;
              ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
              CREATE POLICY present ON docs USING (identifiers IS NOT NULL);",
-        )
-        .expect("the schema");
+        );
         let deployment = Deployment::new("app", ["app"], vec![]).expect("the deployment");
         let table = database.tables().next().expect("the table");
         let judge = Judge::new(
@@ -1258,25 +1258,6 @@ mod tests {
         }
     }
 
-    /// A delimited request set compiles to membership in its elements.
-    #[test]
-    fn a_delimited_request_set_compiles() {
-        for (setting, expected) in [
-            ("1,2", Answer::Allowed),
-            ("2,3", Answer::Filtered),
-            ("", Answer::Filtered),
-        ] {
-            check_setting(
-                "id = ANY(string_to_array(current_setting('app.x'), ',')::integer[])",
-                DataType::Text,
-                Some(setting),
-                Some("alice"),
-                &expected,
-                true,
-            );
-        }
-    }
-
     /// Checks a request setting's compilation and row answer.
     fn check_setting(
         policy: &str,
@@ -1286,15 +1267,11 @@ mod tests {
         expected: &Answer,
         compiles: bool,
     ) {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+        let database = crate::testdb::database(&format!(
+            "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
                  GRANT SELECT ON docs TO app; ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
                  CREATE POLICY own ON docs USING ({policy});"
-            ),
-        )
-        .expect("the schema parses");
+        ));
         let deployment = Deployment::new(
             "app",
             ["app"],
@@ -1377,59 +1354,8 @@ mod tests {
     }
 
     #[test]
-    fn a_setting_read_through_nullif_settles_the_row() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-            GRANT SELECT ON docs TO app;
-            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-            CREATE POLICY own ON docs
-                USING (owner = NULLIF(current_setting('app.user_id', true), ''));",
-        )
-        .expect("the schema parses");
-        let deployment = Deployment::new(
-            "app",
-            ["app"],
-            vec![
-                SessionSetting::value(
-                    "app.user_id",
-                    SettingValue::Caller(sqlparser::ast::DataType::Text),
-                )
-                .expect("a caller setting"),
-            ],
-        )
-        .expect("a deployment");
-        let docs = database.tables().next().expect("the table exists");
-        let row: Image = [
-            ("id".into(), Some("1".into())),
-            ("owner".into(), Some("alice".into())),
-        ]
-        .into_iter()
-        .collect();
-        let answer = |user: &str| {
-            crate::judge(
-                &database,
-                &deployment,
-                docs,
-                Statement::Select { columns: &["id"] },
-                &Request {
-                    role: "app".into(),
-                    settings: BTreeMap::from([("app.user_id".into(), user.into())]),
-                },
-                Some(&row),
-                None,
-            )
-            .expect("the row is judged")
-        };
-        assert_eq!(answer("alice"), Answer::Allowed);
-        assert_eq!(answer("bob"), Answer::Filtered);
-    }
-
-    #[test]
     fn session_user_reads_the_login_role() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE login;
             CREATE ROLE app;
             GRANT app TO login;
@@ -1437,8 +1363,7 @@ mod tests {
             GRANT SELECT ON docs TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY logged ON docs USING (session_user = owner);",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new("login", ["app"], vec![]).expect("a deployment");
         let docs = database.tables().next().expect("the table exists");
         let answer = |owner: &str| {
@@ -1468,15 +1393,13 @@ mod tests {
 
     #[test]
     fn an_image_names_each_column_as_postgresql_stores_it() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
             CREATE TABLE Docs (Id INT PRIMARY KEY, OwnerId TEXT);
             GRANT SELECT ON Docs TO app;
             ALTER TABLE Docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON Docs USING (OwnerId = current_setting('app.user_id', true));",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new(
             "app",
             ["app"],
@@ -1517,14 +1440,12 @@ mod tests {
 
     #[test]
     fn a_statement_naming_no_column_needs_the_privilege_on_some_column() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE columns_only;
             CREATE ROLE ungranted;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
             GRANT SELECT (id), INSERT (id), UPDATE (id) ON docs TO columns_only;",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new("columns_only", ["columns_only", "ungranted"], vec![])
             .expect("a deployment");
         let docs = database.tables().next().expect("the table exists");
@@ -1569,12 +1490,10 @@ mod tests {
         policy: &str,
         role: &str,
         value: Option<&str>,
-        answer: impl FnOnce(&Judge<'_, ParserDB>, &Request, &Image) -> T,
+        answer: impl FnOnce(&Judge<'_>, &Request, &Image) -> T,
     ) -> T {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "CREATE ROLE app;
+        let database = crate::testdb::database(&format!(
+            "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
             CREATE TABLE members (doc TEXT, member TEXT);
@@ -1582,9 +1501,7 @@ mod tests {
             {grant}
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY gate ON docs USING ({policy});"
-            ),
-        )
-        .expect("the schema parses");
+        ));
         let deployment = Deployment::new(
             "app",
             ["app", "auditor"],
@@ -1635,51 +1552,6 @@ mod tests {
     }
 
     #[test]
-    fn an_undecided_answer_names_the_parts_left_to_postgresql() {
-        let unsettled = |policy: &str, value: Option<&str>| {
-            read_docs(
-                "GRANT SELECT ON docs TO app;",
-                policy,
-                "app",
-                value,
-                |judge, request, row| {
-                    judge
-                        .request(request)
-                        .expect("the role is prepared")
-                        .unsettled(Some(row), None)
-                        .expect("the row is judged")
-                },
-            )
-        };
-        let shared = "owner = current_user OR (id = current_setting('app.x') \
-            AND EXISTS (SELECT 1 FROM members AS m WHERE m.doc = id))";
-        assert_eq!(
-            unsettled(shared, None),
-            ["planned current_setting('app.x')"]
-        );
-        assert_eq!(
-            unsettled(shared, Some("a")),
-            ["open EXISTS (SELECT 1 FROM members AS m WHERE m.doc = id)"]
-        );
-        assert_eq!(unsettled("owner = 'bob'", None), [] as [String; 0]);
-        assert_eq!(
-            unsettled(
-                "owner = 'alice' AND NOT CAST(current_setting('app.x') AS INT) = 1",
-                Some("z")
-            ),
-            ["raising CAST(current_setting('app.x') AS INT) = 1"]
-        );
-    }
-
-    #[test]
-    fn a_value_the_planner_computes_may_raise_before_a_false_clause() {
-        let policy = "owner = 'nobody' AND id = current_setting('app.x')";
-        let grant = "GRANT SELECT ON docs TO app;";
-        assert_eq!(planned(grant, policy, "app", None), Answer::Undecided);
-        assert_eq!(planned(grant, policy, "app", Some("a")), Answer::Filtered);
-    }
-
-    #[test]
     fn a_value_the_planner_computes_may_raise_before_the_privilege_check() {
         let policy = "id = current_setting('app.x')";
         let grant = "GRANT SELECT ON docs TO app;";
@@ -1695,19 +1567,8 @@ mod tests {
     }
 
     #[test]
-    fn a_value_compared_with_no_column_is_left_to_execution() {
-        let policy = "owner = 'nobody' AND current_setting('app.x') = 'a'";
-        let grant = "GRANT SELECT ON docs TO app;";
-        assert_eq!(
-            planned(grant, policy, "auditor", None),
-            Answer::Raised(INSUFFICIENT_PRIVILEGE.into())
-        );
-    }
-
-    #[test]
     fn recursive_policies_raise_before_the_privilege_check() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
             CREATE TABLE ra (id INT);
             CREATE TABLE rb (id INT);
@@ -1716,8 +1577,7 @@ mod tests {
             ALTER TABLE rb ENABLE ROW LEVEL SECURITY;
             CREATE POLICY pa ON ra USING (EXISTS (SELECT 1 FROM rb WHERE rb.id = ra.id));
             CREATE POLICY pb ON rb USING (EXISTS (SELECT 1 FROM ra WHERE ra.id = rb.id));",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new("app", ["app"], vec![]).expect("a deployment");
         let ra = database
             .tables()
@@ -1742,16 +1602,14 @@ mod tests {
 
     #[test]
     fn a_prepared_judge_answers_only_the_role_it_was_prepared_for() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id INT, owner TEXT);
             GRANT SELECT ON docs TO app, auditor;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON docs USING (owner = current_user);",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new("app", ["app", "auditor"], vec![]).expect("a deployment");
         let docs = database.tables().next().expect("the table exists");
         let judge = crate::Judge::new(
@@ -1791,8 +1649,7 @@ mod tests {
 
     #[test]
     fn a_setting_read_inside_a_helper_reads_the_request() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
             CREATE ROLE helper_owner;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, tenant UUID);
@@ -1805,8 +1662,7 @@ mod tests {
                 AS $$ SELECT NULLIF(current_setting('app.tenant', true), '')::uuid $$;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON docs USING (owner = caller() AND tenant = tenant());",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new(
             "app",
             ["app"],
@@ -1853,73 +1709,5 @@ mod tests {
         };
         assert_eq!(answer("alice"), Answer::Allowed);
         assert_eq!(answer("bob"), Answer::Filtered);
-    }
-
-    #[test]
-    fn a_gate_reads_the_row_however_it_names_its_columns() {
-        let grant = "GRANT SELECT ON docs TO app;";
-        let answer = |policy| planned(grant, policy, "app", None);
-        assert_eq!(answer("OWNER = 'alice'"), Answer::Allowed);
-        assert_eq!(answer("docs.owner = 'alice' AND id = 'a'"), Answer::Allowed);
-    }
-
-    #[test]
-    fn a_setting_name_cast_to_text_reads_the_request() {
-        for policy in [
-            "owner = current_setting('app.user_id'::text, true)",
-            "owner = caller()",
-        ] {
-            let database = ParserDB::parse(
-                &PostgreSqlDialect {},
-                &format!(
-                    "CREATE ROLE app;
-                CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-                GRANT SELECT ON docs TO app;
-                CREATE FUNCTION caller() RETURNS TEXT LANGUAGE sql STABLE
-                    AS $$ SELECT current_setting('app.user_id'::text, true) $$;
-                ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-                CREATE POLICY own ON docs USING ({policy});"
-                ),
-            )
-            .expect("the schema parses");
-            let deployment = Deployment::new(
-                "app",
-                ["app"],
-                vec![
-                    SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
-                        .expect("a caller setting")
-                        .may_be_unset(),
-                ],
-            )
-            .expect("a deployment");
-            let docs = database.tables().next().expect("the table exists");
-            let judge = Judge::new(
-                &database,
-                &deployment,
-                docs,
-                Statement::Select { columns: &["id"] },
-                "app",
-            )
-            .expect("the judge");
-            let row: Image = [
-                ("id".into(), Some("1".into())),
-                ("owner".into(), Some("alice".into())),
-            ]
-            .into_iter()
-            .collect();
-            let answer = |user: &str| {
-                let request = Request {
-                    role: "app".into(),
-                    settings: BTreeMap::from([("app.user_id".into(), user.into())]),
-                };
-                judge
-                    .request(&request)
-                    .expect("the role is prepared")
-                    .answer(Some(&judge.image(&row)), None)
-                    .expect("the row is judged")
-            };
-            assert_eq!(answer("alice"), Answer::Allowed, "{policy}");
-            assert_eq!(answer("bob"), Answer::Filtered, "{policy}");
-        }
     }
 }

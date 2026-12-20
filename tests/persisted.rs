@@ -5,10 +5,9 @@ use std::fmt::Debug;
 use rlsish::{Request, Rule, Statement, read_rule, reads, residual, set_residual, term};
 use serde::{Serialize, de::DeserializeOwned};
 use sql_traits::{parity::fixtures, prelude::*};
-use sqlparser::{
-    ast::{BinaryOperator, Expr},
-    dialect::PostgreSqlDialect,
-};
+use sqlparser::ast::{BinaryOperator, Expr};
+
+mod common;
 
 /// `value` as it reads back after being stored.
 fn reloaded<T: Serialize + DeserializeOwned>(value: &T) -> T {
@@ -44,9 +43,15 @@ fn every_determined_result_reloads_equal() {
     let mut terms = 0;
     for fixture in fixtures() {
         let case = fixture.expect("the embedded fixture loads").case;
-        let Ok(database) = ParserDB::parse(&PostgreSqlDialect {}, &case.schema) else {
-            continue;
-        };
+        let lease = common::POOL.lease().expect("a cluster comes free");
+        let loaded = lease.create_database().expect("the database is created");
+        loaded
+            .apply(&case.schema)
+            .unwrap_or_else(|error| panic!("{}: applying the schema: {error}", case.name));
+        let database = common::catalog(
+            &mut loaded.connect().expect("connecting to the database"),
+            loaded.name(),
+        );
         let deployment = case
             .config
             .deployment()

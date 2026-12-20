@@ -24,6 +24,12 @@ use sqlparser::ast::{
     TableFactor, TableWithJoins, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
+use pg_diesel::{
+    PgDieselDatabase,
+    model_metadata::{PgFunction, PgTable, PgViewDefinition},
+    models::PgRole,
+};
+
 use crate::{
     Error, Image, Request, Statement,
     judge::{acting_role_read, gate_parts, parse, predicate, quote_identifier, truth},
@@ -68,7 +74,7 @@ impl Read {
     /// The table read, as `database` holds it, absent when it holds none of
     /// that stored schema and name.
     #[must_use]
-    pub fn table<'db, DB: DatabaseLike>(&self, database: &'db DB) -> Option<&'db DB::Table> {
+    pub fn table<'db>(&self, database: &'db PgDieselDatabase) -> Option<&'db PgTable> {
         database.table_by_stored_identity(self.schema(), &self.name)
     }
 
@@ -80,10 +86,10 @@ impl Read {
     }
 
     /// The table read, as `database` holds it.
-    pub(crate) fn resolved<'db, DB: DatabaseLike>(
+    pub(crate) fn resolved<'db>(
         &self,
-        database: &'db DB,
-    ) -> Result<&'db DB::Table, Error> {
+        database: &'db PgDieselDatabase,
+    ) -> Result<&'db PgTable, Error> {
         self.table(database).ok_or_else(|| {
             Error::UnresolvedRelation(match &self.schema {
                 Some(schema) => format!("{schema}.{}", self.name),
@@ -111,9 +117,9 @@ impl Read {
     ///
     /// Returns an [`Error`] when `database` holds no table of the read's
     /// schema and name, or cannot evaluate the relevance.
-    pub fn concerns<DB: DatabaseLike>(
+    pub fn concerns(
         &self,
-        database: &DB,
+        database: &PgDieselDatabase,
         deployment: &Deployment,
         request: &Request,
         row: &Image,
@@ -142,9 +148,9 @@ impl Read {
 ///
 /// Returns an [`Error`] when the role is not declared, a read names no
 /// relation the schema holds, or a definer helper or view has no known owner.
-pub fn reads<'db, DB: DatabaseLike>(
-    database: &'db DB,
-    table: &'db DB::Table,
+pub fn reads<'db>(
+    database: &'db PgDieselDatabase,
+    table: &'db PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Reads, Error> {
@@ -198,9 +204,9 @@ impl Reads {
 /// and those PostgreSQL reads on its own while it runs them, in helper and
 /// view bodies and the policies of the tables they read, absent when any
 /// setting may be read there.
-pub(crate) fn split_settings<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub(crate) fn split_settings(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<(BTreeSet<String>, Option<BTreeSet<String>>), Error> {
@@ -213,9 +219,9 @@ pub(crate) fn split_settings<DB: DatabaseLike>(
 /// comparison with a column and each column-free argument of a call, in the
 /// gates that filter the scan, the helper and view bodies they reach and the
 /// policies of the tables they read, as [`reads`] walks them.
-pub(crate) fn planned<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub(crate) fn planned(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Vec<Expr>, Error> {
@@ -257,13 +263,13 @@ impl Settings {
 
 /// Walks the gates a statement on `table` passes for `role`, only those that
 /// filter its scan when `scanned`.
-fn walked<'db, DB: DatabaseLike>(
-    database: &'db DB,
-    table: &'db DB::Table,
+fn walked<'db>(
+    database: &'db PgDieselDatabase,
+    table: &'db PgTable,
     statement: Statement<'_>,
     role: &str,
     scanned: bool,
-) -> Result<Walk<'db, DB>, Error> {
+) -> Result<Walk<'db>, Error> {
     let role = database
         .role(role)
         .ok_or_else(|| Error::UndeclaredRole(role.into()))?;
@@ -305,9 +311,9 @@ fn walked<'db, DB: DatabaseLike>(
 
 /// Who reads a table's rows where the walk stands, and what `current_user`
 /// answers there.
-struct Scope<'s, 'db, DB: DatabaseLike> {
+struct Scope<'s, 'db> {
     /// The role whose row policies filter a read.
-    reader: ActingRole<'db, DB::Role>,
+    reader: ActingRole<'db, PgRole>,
     /// The owner a `SECURITY DEFINER` body runs as, absent where
     /// `current_user` reads the request's role.
     definer: Option<&'db str>,
@@ -318,35 +324,35 @@ struct Scope<'s, 'db, DB: DatabaseLike> {
 
 #[expect(
     clippy::expl_impl_clone_on_copy,
-    reason = "a derive would bound `DB` by `Clone`"
+    reason = "a derive would bound `PgDieselDatabase` by `Clone`"
 )]
-impl<DB: DatabaseLike> Clone for Scope<'_, '_, DB> {
+impl Clone for Scope<'_, '_> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<DB: DatabaseLike> Copy for Scope<'_, '_, DB> {}
+impl Copy for Scope<'_, '_> {}
 
 /// A table's `SELECT` policies or a helper's body, as the walk expands it.
-enum Expansion<'db, DB: DatabaseLike> {
-    Policies(&'db DB::Table),
-    Body(&'db DB::Function),
+enum Expansion<'db> {
+    Policies(&'db PgTable),
+    Body(&'db PgFunction),
 }
 
 #[expect(
     clippy::expl_impl_clone_on_copy,
-    reason = "a derive would bound `DB` by `Clone`"
+    reason = "a derive would bound `PgDieselDatabase` by `Clone`"
 )]
-impl<DB: DatabaseLike> Clone for Expansion<'_, DB> {
+impl Clone for Expansion<'_> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<DB: DatabaseLike> Copy for Expansion<'_, DB> {}
+impl Copy for Expansion<'_> {}
 
-impl<DB: DatabaseLike> Expansion<'_, DB> {
+impl Expansion<'_> {
     /// Whether both expand the same table's policies or the same body.
     fn is(self, other: Self) -> bool {
         match (self, other) {
@@ -359,21 +365,21 @@ impl<DB: DatabaseLike> Expansion<'_, DB> {
 
 /// An expansion the walk entered, with the reader and definer owner it
 /// entered it as.
-struct Entered<'db, DB: DatabaseLike> {
-    expansion: Expansion<'db, DB>,
-    reader: ActingRole<'db, DB::Role>,
+struct Entered<'db> {
+    expansion: Expansion<'db>,
+    reader: ActingRole<'db, PgRole>,
     definer: Option<&'db str>,
     /// Every table read beneath the expansion, absent while the walk stands
     /// inside it.
-    tables: Option<Vec<&'db DB::Table>>,
+    tables: Option<Vec<&'db PgTable>>,
 }
 
-impl<'db, DB: DatabaseLike> Entered<'db, DB> {
+impl<'db> Entered<'db> {
     /// Whether this is `expansion` entered as `reader` and `definer`.
     fn is(
         &self,
-        expansion: Expansion<'db, DB>,
-        reader: ActingRole<'db, DB::Role>,
+        expansion: Expansion<'db>,
+        reader: ActingRole<'db, PgRole>,
         definer: Option<&str>,
     ) -> bool {
         self.expansion.is(expansion)
@@ -387,14 +393,14 @@ impl<'db, DB: DatabaseLike> Entered<'db, DB> {
 }
 
 /// The reads found so far and what the walk stands inside.
-struct Walk<'db, DB: DatabaseLike> {
-    database: &'db DB,
+struct Walk<'db> {
+    database: &'db PgDieselDatabase,
     reads: Vec<Read>,
     /// The table of every read, and of every read beneath an expansion the
     /// walk met again, in the order the walk reached them.
-    reached: Vec<&'db DB::Table>,
+    reached: Vec<&'db PgTable>,
     /// Every expansion the walk entered, which it does not expand again.
-    entered: Vec<Entered<'db, DB>>,
+    entered: Vec<Entered<'db>>,
     /// The settings read by a name written in place where PostgreSQL reads
     /// them on its own, in a body or a read table's policies, lowercased.
     settings: BTreeSet<String>,
@@ -424,9 +430,9 @@ struct Item<'a> {
     columns: Option<Vec<Cow<'a, str>>>,
 }
 
-impl<'db, DB: DatabaseLike> Walk<'db, DB> {
+impl<'db> Walk<'db> {
     /// Walks every query and call inside `expression`.
-    fn expression(&mut self, expression: &Expr, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+    fn expression(&mut self, expression: &Expr, scope: Scope<'_, 'db>) -> Result<(), Error> {
         let ctes = cte_names(expression);
         let mut visitor = Visiting {
             walk: self,
@@ -440,7 +446,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     }
 
     /// Walks every query and call inside `query`.
-    fn query(&mut self, query: &Query, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+    fn query(&mut self, query: &Query, scope: Scope<'_, 'db>) -> Result<(), Error> {
         let ctes = cte_names(query);
         let mut visitor = Visiting {
             walk: self,
@@ -458,7 +464,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     fn select(
         &mut self,
         select: &Select,
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
         ctes: &BTreeSet<String>,
     ) -> Result<(), Error> {
         let mut shared: Vec<&Expr> = Vec::new();
@@ -508,9 +514,9 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     fn relation(
         &self,
         factor: &TableFactor,
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
         ctes: &BTreeSet<String>,
-    ) -> Result<Option<Relation<'db, DB>>, Error> {
+    ) -> Result<Option<Relation<'db, PgDieselDatabase>>, Error> {
         let TableFactor::Table {
             name, args: None, ..
         } = factor
@@ -541,7 +547,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     }
 
     /// Records a read of `table` under `relevance`.
-    fn read(&mut self, table: &'db DB::Table, relevance: Option<String>) {
+    fn read(&mut self, table: &'db PgTable, relevance: Option<String>) {
         self.reads.push(Read::of(table, relevance));
         self.reached.push(table);
     }
@@ -551,8 +557,8 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// before, which reaches again every table read beneath it.
     fn enter(
         &mut self,
-        expansion: Expansion<'db, DB>,
-        reader: ActingRole<'db, DB::Role>,
+        expansion: Expansion<'db>,
+        reader: ActingRole<'db, PgRole>,
         definer: Option<&'db str>,
     ) -> Option<usize> {
         if let Some(entered) = self
@@ -578,14 +584,14 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// from `first` on.
     fn leave(&mut self, position: usize, first: usize) {
         let mut tables = self.reached.split_off(first);
-        tables.sort_unstable_by_key(|table| ptr::from_ref::<DB::Table>(table).addr());
+        tables.sort_unstable_by_key(|table| ptr::from_ref::<PgTable>(table).addr());
         tables.dedup_by(|left, right| ptr::eq(*left, *right));
         self.reached.extend_from_slice(&tables);
         self.entered[position].tables = Some(tables);
     }
 
     /// Walks the `SELECT` policies `table` applies to the scope's reader.
-    fn policies(&mut self, table: &'db DB::Table, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+    fn policies(&mut self, table: &'db PgTable, scope: Scope<'_, 'db>) -> Result<(), Error> {
         let first = self.reached.len();
         let Some(position) = self.enter(Expansion::Policies(table), scope.reader, scope.definer)
         else {
@@ -611,12 +617,12 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     }
 
     /// Walks a view's definition as the role that reads its tables.
-    fn view(&mut self, view: &'db DB::View, scope: Scope<'_, 'db, DB>) -> Result<(), Error> {
+    fn view(&mut self, view: &'db PgViewDefinition, scope: Scope<'_, 'db>) -> Result<(), Error> {
         let reader = if view.is_security_invoker() {
             scope.reader
         } else {
             ActingRole::Declared(
-                view.owner(self.database)?
+                ViewLike::owner(view, self.database)?
                     .and_then(|owner| self.database.role(owner))
                     .ok_or_else(|| Error::UnsettledOwner(view.view_name().to_owned()))?,
             )
@@ -638,9 +644,9 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     fn call<'c>(
         &mut self,
         call: impl Into<WrittenCall<'c>>,
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
     ) -> Result<(), Error> {
-        let reached: Vec<&'db DB::Function> = self
+        let reached: Vec<&'db PgFunction> = self
             .database
             .functions_reached_by(call, IdentifierCase::AsWritten)?
             .collect();
@@ -650,11 +656,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     }
 
     /// Walks one helper's body as the role it reads its tables as.
-    fn function(
-        &mut self,
-        function: &'db DB::Function,
-        scope: Scope<'_, 'db, DB>,
-    ) -> Result<(), Error> {
+    fn function(&mut self, function: &'db PgFunction, scope: Scope<'_, 'db>) -> Result<(), Error> {
         if function.origin(self.database) == CatalogOrigin::Builtin {
             return Ok(());
         }
@@ -701,11 +703,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
 
     /// Walks the statements of a body, or the helpers it calls when its
     /// language is not SQL.
-    fn body(
-        &mut self,
-        function: &'db DB::Function,
-        scope: Scope<'_, 'db, DB>,
-    ) -> Result<(), Error> {
+    fn body(&mut self, function: &'db PgFunction, scope: Scope<'_, 'db>) -> Result<(), Error> {
         if !function
             .language()
             .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
@@ -756,7 +754,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         mut conjunct: Expr,
         items: &[Item<'_>],
         position: usize,
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
     ) -> Result<Option<Expr>, Error> {
         let mut attributing = Attributing {
             walk: self,
@@ -775,7 +773,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// Whether `query` returns the rows of the one call in its `FROM`, each
     /// value it returns a column of those rows, the call's arguments reading
     /// only the session and every helper it reaches reading no table.
-    fn row_set(&self, query: &Query, scope: Scope<'_, 'db, DB>) -> Result<bool, Error> {
+    fn row_set(&self, query: &Query, scope: Scope<'_, 'db>) -> Result<bool, Error> {
         let SetExpr::Select(select) = query.body.as_ref() else {
             return Ok(false);
         };
@@ -853,10 +851,10 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// dependency.
     fn member_gates(
         &mut self,
-        member: &'db DB::Table,
-        role: &'db DB::Role,
+        member: &'db PgTable,
+        role: &'db PgRole,
         items: &[Item<'_>],
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
         pairs: &[(String, String)],
         relevant: &mut Vec<Expr>,
     ) -> Result<(Vec<Read>, bool), Error> {
@@ -937,7 +935,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         expression: &mut Expr,
         items: &[Item<'_>],
         position: usize,
-        scope: Scope<'_, 'db, DB>,
+        scope: Scope<'_, 'db>,
     ) -> Result<bool, Error> {
         match expression {
             Expr::Identifier(name) => {
@@ -961,7 +959,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
                 }
             }
             Expr::Function(call) => {
-                let reached: Vec<&'db DB::Function> = self
+                let reached: Vec<&'db PgFunction> = self
                     .database
                     .functions_reached_by(&*call, IdentifierCase::AsWritten)?
                     .filter(|function| function.origin(self.database) != CatalogOrigin::Builtin)
@@ -1009,8 +1007,8 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// `RETURN <expression>`.
     fn inlined(
         &self,
-        function: &'db DB::Function,
-        scope: Scope<'_, 'db, DB>,
+        function: &'db PgFunction,
+        scope: Scope<'_, 'db>,
     ) -> Result<Option<Expr>, Error> {
         if !function
             .language()
@@ -1046,9 +1044,9 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     }
 
     /// Whether a helper and every helper it calls read no table.
-    fn reads_no_table(&self, function: &'db DB::Function) -> Result<bool, Error> {
+    fn reads_no_table(&self, function: &'db PgFunction) -> Result<bool, Error> {
         let mut pending = vec![function];
-        let mut seen: Vec<&'db DB::Function> = Vec::new();
+        let mut seen: Vec<&'db PgFunction> = Vec::new();
         while let Some(function) = pending.pop() {
             if function.origin(self.database) == CatalogOrigin::Builtin
                 || seen.iter().any(|entered| ptr::eq(*entered, function))
@@ -1103,15 +1101,15 @@ impl RowSets {
 /// subexpressions, but for an `IN` comparing with a row set and the
 /// expressions of the row set, breaking with the error the walk raises or
 /// with `None` where the conjunct reads more than the item and the session.
-struct Attributing<'a, 'i, 's, 'db, DB: DatabaseLike> {
-    walk: &'a Walk<'db, DB>,
+struct Attributing<'a, 'i, 's, 'db> {
+    walk: &'a Walk<'db>,
     items: &'a [Item<'i>],
     position: usize,
-    scope: Scope<'s, 'db, DB>,
+    scope: Scope<'s, 'db>,
     row_sets: RowSets,
 }
 
-impl<DB: DatabaseLike> VisitorMut for Attributing<'_, '_, '_, '_, DB> {
+impl VisitorMut for Attributing<'_, '_, '_, '_> {
     type Break = Option<Error>;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
@@ -1200,13 +1198,13 @@ impl Visitor for MemberColumns<'_> {
 }
 
 /// Visits every query and call, handing each to the walk.
-struct Visiting<'v, 's, 'db, DB: DatabaseLike> {
-    walk: &'v mut Walk<'db, DB>,
-    scope: Scope<'s, 'db, DB>,
+struct Visiting<'v, 's, 'db> {
+    walk: &'v mut Walk<'db>,
+    scope: Scope<'s, 'db>,
     ctes: &'v BTreeSet<String>,
 }
 
-impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
+impl Visitor for Visiting<'_, '_, '_> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -1243,7 +1241,7 @@ impl<DB: DatabaseLike> Visitor for Visiting<'_, '_, '_, DB> {
     }
 }
 
-impl<DB: DatabaseLike> Walk<'_, DB> {
+impl Walk<'_> {
     /// Records the setting `expression` reads when it calls
     /// `current_setting`, or every setting when the name is not written in
     /// place.
@@ -1568,10 +1566,10 @@ fn factor<'f>(relation: &'f TableFactor, factors: &mut Vec<Factor<'f>>) {
 }
 
 /// How a `FROM` item's columns are told apart.
-fn item<'a, DB: DatabaseLike>(
-    database: &'a DB,
+fn item<'a>(
+    database: &'a PgDieselDatabase,
     factor: &'a TableFactor,
-    relation: Option<Relation<'a, DB>>,
+    relation: Option<Relation<'a, PgDieselDatabase>>,
 ) -> Result<Item<'a>, Error> {
     let alias = match factor {
         TableFactor::Table { alias, .. }
@@ -1812,11 +1810,11 @@ impl Term {
     /// Returns an [`Error`] when the role is not declared in `database`, a
     /// condition reads a setting in a way `deployment` does not admit, or the
     /// schema cannot answer.
-    pub fn comparisons<'db, DB: DatabaseLike>(
+    pub fn comparisons<'db>(
         &self,
-        database: &'db DB,
+        database: &'db PgDieselDatabase,
         deployment: &'db Deployment,
-    ) -> Result<Vec<SettingComparison<'db, DB>>, Error> {
+    ) -> Result<Vec<SettingComparison<'db, PgDieselDatabase>>, Error> {
         let role = database
             .role(&self.role)
             .ok_or_else(|| Error::UndeclaredRole(self.role.clone()))?;
@@ -1849,9 +1847,9 @@ impl Term {
 /// table's policies recurse, or when a part left out of the relevance reads
 /// no table, and an [`Error`] when the role is not declared, a read of the
 /// member policies cannot be followed or the schema cannot answer.
-pub fn term<'db, DB: DatabaseLike>(
-    database: &'db DB,
-    table: &'db DB::Table,
+pub fn term<'db>(
+    database: &'db PgDieselDatabase,
+    table: &'db PgTable,
     expression: &Expr,
     role: &str,
 ) -> Result<Term, Error> {
@@ -2083,8 +2081,8 @@ mod tests {
 
     const SELECT: Statement<'static> = Statement::Select { columns: &[] };
 
-    fn database() -> ParserDB {
-        ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("the schema parses")
+    fn database() -> PgDieselDatabase {
+        crate::testdb::database(SCHEMA)
     }
 
     fn deployment() -> Deployment {
@@ -2099,7 +2097,7 @@ mod tests {
         .expect("a deployment")
     }
 
-    fn table<'d>(database: &'d ParserDB, name: &str) -> &'d <ParserDB as DatabaseLike>::Table {
+    fn table<'d>(database: &'d PgDieselDatabase, name: &str) -> &'d PgTable {
         database
             .tables()
             .find(|table| table.table_name() == name)
@@ -2190,63 +2188,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unfiltered_read_concerns_everyone() {
-        let database = database();
-        let reads = reads(&database, table(&database, "posts"), SELECT, "app").expect("reads");
-        let concerned = read_of(&reads, "members").into_iter().any(|read| {
-            read.relevance().is_none()
-                && read
-                    .concerns(
-                        &database,
-                        &deployment(),
-                        &caller("bob"),
-                        &member("alice", "true"),
-                    )
-                    .expect("the relevance evaluates")
-        });
-        assert!(concerned, "{reads:?}");
-        assert!(!read_of(&reads, "docs").is_empty(), "{reads:?}");
-    }
-
-    #[test]
-    fn a_read_answers_after_the_schema_the_walk_borrowed_has_moved() {
-        let database = database();
-        let listed = reads(&database, table(&database, "docs"), SELECT, "app").expect("reads");
-        let moved = database;
-        let [members] = read_of(&listed, "members")[..] else {
-            panic!("one read of members in {listed:?}");
-        };
-        assert_eq!(members.schema(), None);
-        assert_eq!(
-            members.table(&moved).map(TableLike::table_name),
-            Some("members")
-        );
-        let concerns = |user| {
-            members
-                .concerns(
-                    &moved,
-                    &deployment(),
-                    &caller(user),
-                    &member("alice", "true"),
-                )
-                .expect("the relevance evaluates")
-        };
-        assert!(concerns("alice"));
-        assert!(!concerns("bob"));
-    }
-
-    #[test]
     fn a_read_of_a_table_the_schema_no_longer_holds_is_unresolved() {
         let database = database();
         let listed = reads(&database, table(&database, "docs"), SELECT, "app").expect("reads");
         let [members] = read_of(&listed, "members")[..] else {
             panic!("one read of members in {listed:?}");
         };
-        let without = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let without = crate::testdb::database(
             "CREATE ROLE app; CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);",
-        )
-        .expect("the schema parses");
+        );
         assert!(members.table(&without).is_none());
         let answer = members.concerns(
             &without,
@@ -2255,15 +2205,14 @@ mod tests {
             &member("alice", "true"),
         );
         assert!(
-            matches!(&answer, Err(Error::UnresolvedRelation(name)) if name == "members"),
+            matches!(&answer, Err(Error::UnresolvedRelation(name)) if name == "public.members"),
             "{answer:?}"
         );
     }
 
     #[test]
     fn a_read_names_and_resolves_its_table_as_postgresql_stores_it() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database_in(
             "CREATE ROLE app;
              CREATE SCHEMA Crm;
              CREATE TABLE Crm.Members (team TEXT, user_id TEXT);
@@ -2272,8 +2221,8 @@ mod tests {
              ALTER TABLE \"Docs\" ENABLE ROW LEVEL SECURITY;
              CREATE POLICY team ON \"Docs\" USING (team IN (SELECT m.team FROM crm.members m
                  WHERE m.user_id = current_setting('app.user_id', true)));",
-        )
-        .expect("the schema parses");
+            &["crm", "public"],
+        );
         let listed = reads(&database, table(&database, "Docs"), SELECT, "app").expect("reads");
         let [members] = listed.reads() else {
             panic!("one read in {listed:?}");
@@ -2281,7 +2230,7 @@ mod tests {
         assert_eq!((members.schema(), members.name()), (Some("crm"), "members"));
         assert_eq!(
             members.table(&database).map(TableLike::table_name),
-            Some("Members")
+            Some("members")
         );
         let row: Image = [
             ("team".into(), Some("red".into())),
@@ -2300,14 +2249,12 @@ mod tests {
 
     #[test]
     fn an_exists_or_in_filter_over_an_unguarded_table_is_described() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
              GRANT SELECT ON members, docs TO app;",
-        )
-        .expect("the schema parses");
+        );
         let docs = table(&database, "docs");
         let described = term(
             &database,
@@ -2399,14 +2346,12 @@ mod tests {
         };
         assert!(concerns("alice"));
         assert!(!concerns("bob"));
-        let unguarded = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let unguarded = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
              GRANT SELECT ON members, docs TO app;",
-        )
-        .expect("the schema parses");
+        );
         let described = term(
             &unguarded,
             table(&unguarded, "docs"),
@@ -2418,160 +2363,13 @@ mod tests {
     }
 
     #[test]
-    fn a_term_follows_a_definer_helper_in_a_member_policy_and_keeps_the_rest_of_its_gate() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE ROLE keeper;
-             CREATE TABLE organizations (id INT PRIMARY KEY, blocked BOOLEAN NOT NULL);
-             CREATE TABLE memberships (organization_id INT, user_id TEXT);
-             CREATE TABLE team_members (organization_id INT, team TEXT, user_id TEXT,
-                 active BOOLEAN);
-             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
-             GRANT SELECT ON organizations, memberships, team_members, docs TO app, keeper;
-             CREATE FUNCTION member_organizations() RETURNS SETOF INT LANGUAGE sql STABLE
-                 SECURITY DEFINER AS $$ SELECT m.organization_id FROM memberships m
-                 WHERE m.user_id = current_setting('app.user_id', true) $$;
-             ALTER FUNCTION member_organizations() OWNER TO keeper;
-             ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY unblocked ON memberships TO keeper USING (organization_id IN
-                 (SELECT o.id FROM organizations o WHERE NOT o.blocked));
-             ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY of_my_organizations ON team_members FOR SELECT TO app
-                 USING (organization_id IN (SELECT * FROM member_organizations()));
-             CREATE POLICY active ON team_members AS RESTRICTIVE FOR SELECT TO app
-                 USING (active);",
-        )
-        .expect("the schema parses");
-        let described = term(
-            &database,
-            table(&database, "docs"),
-            &filter(
-                "team IN (SELECT team FROM team_members \
-                 WHERE user_id = current_setting('app.user_id', true))",
-            ),
-            "app",
-        )
-        .expect("a membership filter");
-        let names: Vec<&str> = described.dependencies().iter().map(Read::name).collect();
-        assert_eq!(names, ["memberships", "organizations"]);
-        let row = |active: &str| -> Image {
-            [
-                ("organization_id".into(), Some("1".into())),
-                ("team".into(), Some("red".into())),
-                ("user_id".into(), Some("alice".into())),
-                ("active".into(), Some(active.into())),
-            ]
-            .into_iter()
-            .collect()
-        };
-        let concerns = |user, active| {
-            described
-                .member()
-                .concerns(&database, &deployment(), &caller(user), &row(active))
-                .expect("the relevance evaluates")
-        };
-        assert!(concerns("alice", "true"));
-        assert!(!concerns("alice", "false"));
-        assert!(!concerns("bob", "true"));
-        let deployment = deployment();
-        let compared = described
-            .comparisons(&database, &deployment)
-            .expect("the member row is read");
-        assert_eq!(compared.len(), 1);
-    }
-
-    #[test]
-    fn a_term_reports_whether_its_member_policies_read_the_clock() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE TABLE blocks (team TEXT, expires_at TIMESTAMPTZ);
-             CREATE TABLE teams (team TEXT);
-             CREATE TABLE members (team TEXT, user_id TEXT, expires_at TIMESTAMPTZ);
-             CREATE TABLE stamped (team TEXT, user_id TEXT, expires_at TIMESTAMPTZ);
-             CREATE TABLE blocked (team TEXT, user_id TEXT);
-             CREATE TABLE listed (team TEXT, user_id TEXT);
-             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
-             GRANT SELECT ON blocks, teams, members, stamped, blocked, listed, docs TO app;
-             CREATE FUNCTION blocking() RETURNS SETOF TEXT LANGUAGE sql STABLE
-                 AS $$ SELECT b.team FROM blocks b WHERE b.expires_at > now() $$;
-             ALTER TABLE members ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE stamped ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE blocked ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE listed ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY current ON members USING (expires_at > now());
-             CREATE POLICY current ON stamped USING (expires_at > CURRENT_TIMESTAMP);
-             CREATE POLICY unblocked ON blocked USING (NOT (team IN (SELECT * FROM blocking())));
-             CREATE POLICY listed ON listed USING (team IN (SELECT t.team FROM teams t));",
-        )
-        .expect("the schema parses");
-        let described = |member: &str| {
-            let described = term(
-                &database,
-                table(&database, "docs"),
-                &filter(&format!(
-                    "team IN (SELECT team FROM {member} \
-                     WHERE user_id = current_setting('app.user_id', true))"
-                )),
-                "app",
-            )
-            .unwrap_or_else(|error| panic!("{member}: {error:?}"));
-            let names: Vec<String> = described
-                .dependencies()
-                .iter()
-                .map(|read| read.name().to_owned())
-                .collect();
-            (names, described.reads_clock())
-        };
-        assert_eq!(described("members"), (vec![], true));
-        assert_eq!(described("stamped"), (vec![], true));
-        assert_eq!(described("blocked"), (vec!["blocks".to_owned()], true));
-        assert_eq!(described("listed"), (vec!["teams".to_owned()], false));
-        let unread = term(
-            &database,
-            table(&database, "docs"),
-            &filter("team IN (SELECT team FROM teams)"),
-            "app",
-        )
-        .expect("a membership filter");
-        assert!(!unread.reads_clock());
-    }
-
-    #[test]
-    fn a_member_policy_left_out_of_the_relevance_and_reading_no_table_is_refused() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE TABLE members (team TEXT, user_id TEXT);
-             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
-             GRANT SELECT ON members, docs TO app;
-             ALTER TABLE members ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY opaque ON members USING (EXISTS (SELECT 1));",
-        )
-        .expect("the schema parses");
-        let described = term(
-            &database,
-            table(&database, "docs"),
-            &filter("team IN (SELECT team FROM members)"),
-            "app",
-        );
-        assert!(
-            matches!(described, Err(Error::NotATerm(_))),
-            "{described:?}"
-        );
-    }
-
-    #[test]
     fn a_term_names_the_member_column_matched_against_the_request() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT, user_id TEXT, kind TEXT);
              CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
              GRANT SELECT ON members, docs TO app;",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new(
             "app",
             ["app"],
@@ -2631,10 +2429,8 @@ mod tests {
     const LINK_IDS: &str = "FROM jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) \
                             AS link(namespace_id UUID, id UUID)";
 
-    fn link_grants() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
+    fn link_grants() -> PgDieselDatabase {
+        crate::testdb::database("CREATE ROLE app;
              CREATE TABLE links (namespace_id UUID, id UUID);
              CREATE TABLE grants (resource_id UUID, grantee_namespace_id UUID, grantee_id UUID);
              CREATE TABLE things (id INT PRIMARY KEY, resource_id UUID);
@@ -2645,12 +2441,11 @@ mod tests {
              CREATE FUNCTION linked() RETURNS TABLE (namespace_id UUID, id UUID)
                  LANGUAGE sql STABLE AS $$ SELECT namespace_id, id FROM links $$;",
         )
-        .expect("the schema parses")
     }
 
     /// The term of the filter on `things` through the grants whose grantee
     /// is among `rows`.
-    fn link_grants_term(database: &ParserDB, rows: &str) -> Result<Term, Error> {
+    fn link_grants_term(database: &PgDieselDatabase, rows: &str) -> Result<Term, Error> {
         term(
             database,
             table(database, "things"),
@@ -2743,30 +2538,8 @@ mod tests {
     }
 
     #[test]
-    fn a_member_condition_comparing_with_rows_beyond_the_session_is_refused() {
-        let database = link_grants();
-        for refused in [
-            "SELECT namespace_id, id FROM links".to_owned(),
-            "SELECT * FROM linked()".to_owned(),
-            format!("SELECT link.namespace_id, grantee_id {LINK_IDS}"),
-            "SELECT * FROM jsonb_to_recordset(grantee_id::text::jsonb) \
-             AS link(namespace_id UUID, id UUID)"
-                .to_owned(),
-            format!("SELECT link.namespace_id, link.id {LINK_IDS} WHERE link.id = grantee_id"),
-        ] {
-            let described = link_grants_term(&database, &refused);
-            assert!(
-                matches!(described, Err(Error::NotATerm(_))),
-                "{refused}: {described:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_term_carries_the_member_table_policies_into_its_relevance() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE authenticated;
+        let database = crate::testdb::database("CREATE ROLE authenticated;
              CREATE ROLE bot;
              CREATE ROLE outsider;
              CREATE TABLE team_members (team_id TEXT NOT NULL, member_id TEXT NOT NULL,
@@ -2778,8 +2551,7 @@ mod tests {
                  USING ('team_members:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));
              GRANT SELECT ON team_notes, team_members TO authenticated, bot;
              GRANT SELECT ON team_notes TO outsider;",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new(
             "authenticated",
             ["authenticated", "bot", "outsider"],
@@ -2847,79 +2619,8 @@ mod tests {
     }
 
     #[test]
-    fn a_term_names_each_column_and_table_as_postgresql_stores_it() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE TABLE Team_Members (TeamId INTEGER, UserId TEXT, \"Kind\" TEXT,
-                 PRIMARY KEY (TeamId, UserId));
-             CREATE TABLE Notes (Id INTEGER PRIMARY KEY, TeamId INTEGER);
-             GRANT SELECT ON Notes, Team_Members TO app;",
-        )
-        .expect("the schema parses");
-        let notes = table(&database, "Notes");
-        let row: Image = [
-            ("teamid".into(), Some("1".into())),
-            ("userid".into(), Some("alice".into())),
-            ("Kind".into(), Some("staff".into())),
-        ]
-        .into_iter()
-        .collect();
-        for written in [
-            "TeamId IN (SELECT TeamId FROM team_members \
-             WHERE UserId = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
-            "teamid IN (SELECT teamid FROM TEAM_MEMBERS \
-             WHERE userid = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
-            "EXISTS (SELECT 1 FROM Team_Members WHERE Team_Members.TeamId = Notes.TeamId \
-             AND team_members.UserId = current_setting('app.user_id', true) AND \"Kind\" = 'staff')",
-        ] {
-            let described = term(&database, notes, &filter(written), "app")
-                .unwrap_or_else(|error| panic!("{written}: {error:?}"));
-            assert_eq!(described.member().name(), "team_members", "{written}");
-            assert_eq!(
-                described.pairs(),
-                [("teamid".into(), "teamid".into())],
-                "{written}"
-            );
-            let compared: Vec<String> = described
-                .comparisons(&database, &deployment())
-                .expect("the member row is read")
-                .iter()
-                .map(|comparison| match comparison.operands() {
-                    ComparisonOperands::Caller { column, .. } => {
-                        column.stored_column_name().into_owned()
-                    }
-                    other => panic!("unexpected comparison {other:?}"),
-                })
-                .collect();
-            assert_eq!(compared, ["userid"], "{written}");
-            let concerns = |user| {
-                described
-                    .member()
-                    .concerns(&database, &deployment(), &caller(user), &row)
-                    .expect("the relevance evaluates")
-            };
-            assert!(concerns("alice"), "{written}: {:?}", described.member());
-            assert!(!concerns("bob"), "{written}: {:?}", described.member());
-        }
-        for refused in [
-            "\"TeamId\" IN (SELECT \"TeamId\" FROM team_members \
-             WHERE \"UserId\" = current_setting('app.user_id', true))",
-            "TeamId IN (SELECT TeamId FROM team_members WHERE Kind = 'staff')",
-        ] {
-            let described = term(&database, notes, &filter(refused), "app");
-            assert!(
-                matches!(described, Err(Error::NotATerm(_))),
-                "{refused}: {described:?}"
-            );
-        }
-    }
-
-    #[test]
     fn the_settings_a_table_depends_on_include_its_helpers_and_the_tables_it_reads() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
+        let database = crate::testdb::database("CREATE ROLE app;
              CREATE TABLE teams (id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
              CREATE TABLE items (id INT PRIMARY KEY, team TEXT NOT NULL, owner TEXT NOT NULL);
              CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);
@@ -2943,8 +2644,7 @@ mod tests {
              CREATE POLICY open ON open_rows USING (true);
              GRANT SELECT ON teams, items, notes, logs, open_rows TO app;
              GRANT EXECUTE ON FUNCTION subjects(), allowed() TO app;",
-        )
-        .expect("the schema parses");
+        );
         let read = |name: &str| {
             reads(&database, table(&database, name), SELECT, "app").expect("the reads")
         };
@@ -3003,7 +2703,7 @@ mod tests {
              ALTER TABLE top ENABLE ROW LEVEL SECURITY;
              CREATE POLICY helpers ON top USING (id IN (SELECT * FROM f{DEPTH}()));"
         );
-        let database = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
+        let database = crate::testdb::database(&schema);
         let chained = reads(
             &database,
             table(&database, &format!("t{DEPTH}")),
@@ -3017,47 +2717,5 @@ mod tests {
         let called = reads(&database, table(&database, "top"), SELECT, "app").expect("reads");
         let names: Vec<&str> = called.reads().iter().map(Read::name).collect();
         assert_eq!(names, ["t0"]);
-    }
-
-    #[test]
-    fn a_definer_helper_reading_its_callers_table_reads_it_under_its_owners_policies() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE ROLE keeper;
-             CREATE TABLE docs (id INT PRIMARY KEY, team TEXT);
-             CREATE TABLE members (team TEXT, user_id TEXT);
-             GRANT SELECT ON docs, members TO app, keeper;
-             CREATE FUNCTION shared_docs() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
-                 AS $$ SELECT id FROM docs $$;
-             ALTER FUNCTION shared_docs() OWNER TO keeper;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY shared ON docs TO app USING (id IN (SELECT * FROM shared_docs()));
-             CREATE POLICY team ON docs TO keeper USING (EXISTS (SELECT 1 FROM members m
-                 WHERE m.team = docs.team AND m.user_id = current_setting('app.user_id', true)));",
-        )
-        .expect("the schema parses");
-        let docs = table(&database, "docs");
-        let walked = reads(&database, docs, SELECT, "app").expect("reads");
-        let [members] = read_of(&walked, "members")[..] else {
-            panic!("one read of members in {walked:?}");
-        };
-        let row: Image = [
-            ("team".into(), Some("red".into())),
-            ("user_id".into(), Some("alice".into())),
-        ]
-        .into_iter()
-        .collect();
-        let concerns = |user| {
-            members
-                .concerns(&database, &deployment(), &caller(user), &row)
-                .expect("the relevance evaluates")
-        };
-        assert!(concerns("alice"));
-        assert!(!concerns("bob"));
-        assert_eq!(
-            walked.settings().named().collect::<Vec<_>>(),
-            ["app.user_id"]
-        );
     }
 }

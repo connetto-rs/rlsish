@@ -1,4 +1,6 @@
-//! rlsish as an rls-parity engine, answering a case's probes on its seeded database.
+//! rlsish as an rls-parity engine, answering a case's probes on its seeded
+//! PostgreSQL 18 database, whose schema it reads through `pg_diesel` over the
+//! connection each entry point takes.
 
 use alloc::{
     borrow::ToOwned,
@@ -17,6 +19,12 @@ use diesel::{
     result::{DatabaseErrorInformation, Error as DieselError},
     sql_types::{Array, Bool, Jsonb, Nullable, Text},
 };
+use pg_diesel::{
+    PgDieselDatabase,
+    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
+    model_metadata::PgTable,
+    schema::pg_catalog::pg_namespace::pg_namespace,
+};
 use serde_json::Value;
 use sql_traits::{
     parity::{
@@ -25,7 +33,6 @@ use sql_traits::{
     },
     prelude::*,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{
     Answer, Image, Reads, Request, Residual, ResidualGate, SetGates, SetResidual, Statement,
@@ -39,7 +46,35 @@ mod sql {
     #[diesel::declare_sql_function]
     extern "SQL" {
         fn set_config(name: Text, value: Text, local: Bool) -> Text;
+        fn current_database() -> Text;
     }
+}
+
+/// Reads every schema of the database `connection` reaches but PostgreSQL's
+/// own, in one `REPEATABLE READ READ ONLY` transaction.
+fn catalog(connection: &mut PgConnection) -> Result<PgDieselDatabase, PgDatabaseBuildError> {
+    connection
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(|connection| {
+            let database =
+                diesel::select(sql::current_database()).get_result::<String>(connection)?;
+            let schemas = pg_namespace::table
+                .select(pg_namespace::nspname)
+                .filter(
+                    pg_namespace::nspname
+                        .not_like("pg\\_%")
+                        .and(pg_namespace::nspname.ne("information_schema")),
+                )
+                .load::<String>(connection)?;
+            PgDieselDatabase::try_from(
+                PgDieselDatabaseBuilder::default()
+                    .connection(connection)
+                    .catalog(database)
+                    .schemas(schemas),
+            )
+        })
 }
 
 mod sweep;
@@ -156,7 +191,7 @@ pub fn replay(
     connection: &mut PgConnection,
 ) -> Result<Replay, ParityError> {
     let probes: Vec<Probe> = probes.into_iter().collect();
-    let schema = match ParserDB::parse(&PostgreSqlDialect {}, &case.schema) {
+    let schema = match catalog(connection) {
         Ok(schema) => schema,
         Err(error) => {
             let reason = error.to_string();
@@ -241,10 +276,7 @@ fn answered(probe: Probe, answer: ParityAnswer) -> EngineAnswer {
 }
 
 /// The schema's table the case declares, absent when the name is no table.
-fn lookup<'s>(
-    schema: &'s ParserDB,
-    table: &Table,
-) -> Option<&'s <ParserDB as DatabaseLike>::Table> {
+fn lookup<'s>(schema: &'s PgDieselDatabase, table: &Table) -> Option<&'s PgTable> {
     schema
         .tables()
         .find(|candidate| candidate.stored_table_name() == table.name)
@@ -320,8 +352,8 @@ impl Target<'_> {
     fn images(
         &self,
         connection: &mut PgConnection,
-        schema: &ParserDB,
-        table: &<ParserDB as DatabaseLike>::Table,
+        schema: &PgDieselDatabase,
+        table: &PgTable,
     ) -> Result<[Option<Image>; 2], ParityError> {
         let columns: Vec<String> = table
             .columns(schema)
@@ -535,7 +567,7 @@ fn image(
 /// One case's replay in progress.
 struct Run<'r, 'c> {
     case: &'c Case,
-    schema: &'r ParserDB,
+    schema: &'r PgDieselDatabase,
     deployment: &'r Deployment,
     targets: BTreeMap<(String, String), Target<'c>>,
     connection: &'r mut PgConnection,
@@ -739,7 +771,7 @@ pub fn flips(
     deployment: &Deployment,
     connection: &mut PgConnection,
 ) -> Result<Flips, ParityError> {
-    let schema = match ParserDB::parse(&PostgreSqlDialect {}, &case.schema) {
+    let schema = match catalog(connection) {
         Ok(schema) => schema,
         Err(error) => {
             return Ok(Flips {
@@ -749,7 +781,7 @@ pub fn flips(
         }
     };
     let mut refusal = None;
-    let mut declared: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
+    let mut declared: Vec<&PgTable> = Vec::new();
     for table in &case.config.tables {
         match lookup(&schema, table) {
             Some(found) => declared.push(found),
@@ -759,7 +791,7 @@ pub fn flips(
         }
     }
     let watchers = watchers(case, &schema, &declared)?;
-    let mut read: Vec<&<ParserDB as DatabaseLike>::Table> = Vec::new();
+    let mut read: Vec<&PgTable> = Vec::new();
     for each in watchers
         .iter()
         .flat_map(|watcher| watcher.reads.iter().flat_map(Reads::reads))
@@ -839,8 +871,8 @@ pub fn flips(
 /// reads the `SELECT` policies of every table of `declared` make for it.
 fn watchers<'s>(
     case: &'s Case,
-    schema: &'s ParserDB,
-    declared: &[&'s <ParserDB as DatabaseLike>::Table],
+    schema: &'s PgDieselDatabase,
+    declared: &[&'s PgTable],
 ) -> Result<Vec<Watcher<'s>>, crate::Error> {
     case.config
         .callers
@@ -884,7 +916,7 @@ struct Located {
 fn seen(
     connection: &mut PgConnection,
     watchers: &[Watcher<'_>],
-    tables: &[&<ParserDB as DatabaseLike>::Table],
+    tables: &[&PgTable],
 ) -> Result<Vec<Vec<Seen>>, DieselError> {
     let mut seen = Vec::with_capacity(watchers.len());
     for watcher in watchers {
@@ -929,7 +961,7 @@ fn seen(
 
 /// A table's stored name as a statement writes it, quoted and
 /// schema-qualified when the schema names one.
-fn qualified(table: &<ParserDB as DatabaseLike>::Table) -> String {
+fn qualified(table: &PgTable) -> String {
     let name = identifier(&table.stored_table_name());
     match table.stored_table_schema() {
         Some(schema) => format!("{}.{name}", identifier(&schema)),
@@ -975,7 +1007,7 @@ pub struct SetComparison {
 /// PostgreSQL fails outside a statement under test.
 pub fn sets(case: &Case, connection: &mut PgConnection) -> Result<SetComparison, ParityError> {
     let mut comparison = SetComparison::default();
-    let Ok(schema) = ParserDB::parse(&PostgreSqlDialect {}, &case.schema) else {
+    let Ok(schema) = catalog(connection) else {
         return Ok(comparison);
     };
     for declared in &case.config.tables {

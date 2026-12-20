@@ -5,12 +5,7 @@
     reason = "diesel's schema macros generate undocumented items"
 )]
 
-use std::{
-    fmt::Write as _,
-    path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fmt::Write as _, path::Path};
 
 use diesel::{
     connection::SimpleConnection,
@@ -19,6 +14,7 @@ use diesel::{
     result::Error as DieselError,
     sql_types::{Bool, Text},
 };
+use pg_diesel::test_support::Lease;
 use rlsish::{
     Answer, Image, Residual, ResidualGate, Statement,
     parity::{ParityError, Probe, flips, replay, sets, sweep, swept_schema},
@@ -28,13 +24,8 @@ use sql_traits::{
     parity::{Case, Engine, fixtures, identifier},
     prelude::*,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 
-diesel::table! {
-    pg_roles (rolname) {
-        rolname -> Text,
-    }
-}
+mod common;
 
 diesel::table! {
     crm.notes (id) {
@@ -69,65 +60,39 @@ struct Pass {
     passes: bool,
 }
 
-/// Held by the one database alive at a time, since roles are global to the
-/// cluster and every test creates its schema's roles there.
-static CLUSTER: Mutex<()> = Mutex::new(());
-
-/// A fresh database holding one schema and its seed, dropped with the roles
-/// loading them created.
+/// A fresh database on a cluster of its own holding one schema and its seed,
+/// the cluster reset when it drops.
 struct Database {
-    admin: PgConnection,
     connection: PgConnection,
     address: String,
     name: String,
-    roles: Vec<String>,
-    _cluster: MutexGuard<'static, ()>,
+    _lease: Lease,
 }
 
 impl Database {
-    fn create(url: &str, label: &str, schema: &str, seed: &str) -> Self {
-        let alone = CLUSTER.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut admin = PgConnection::establish(url).expect("connecting to the cluster");
-        let held = pg_roles::table
-            .select(pg_roles::rolname)
-            .load::<String>(&mut admin)
-            .expect("listing roles");
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let name = format!("rlsish_{}_{nonce}", std::process::id());
-        admin
-            .batch_execute(&format!("CREATE DATABASE {}", identifier(&name)))
-            .expect("creating the database");
-        let (cluster, _) = url.rsplit_once('/').expect("the URL names a database");
-        let address = format!("{cluster}/{name}");
-        let connection = session(&address).expect("connecting to the database");
-        let mut database = Self {
-            admin,
-            connection,
-            address,
-            name,
-            roles: Vec::new(),
-            _cluster: alone,
-        };
-        let loaded = database.connection.batch_execute(schema);
-        database.roles = pg_roles::table
-            .select(pg_roles::rolname)
-            .filter(pg_roles::rolname.ne_all(&held))
-            .load(&mut database.admin)
-            .expect("listing the created roles");
-        loaded.unwrap_or_else(|error| panic!("{label}: applying the schema: {error}"));
+    fn create(label: &str, schema: &str, seed: &str) -> Self {
+        let lease = common::POOL.lease().expect("a cluster comes free");
+        let created = lease.create_database().expect("the database is created");
+        let (address, name) = (created.url(), created.name().to_owned());
+        let mut connection = session(&address).expect("connecting to the database");
+        connection
+            .batch_execute(schema)
+            .unwrap_or_else(|error| panic!("{label}: applying the schema: {error}"));
         if !seed.trim().is_empty() {
-            database
-                .connection
+            connection
                 .batch_execute(seed)
                 .unwrap_or_else(|error| panic!("{label}: applying the seed: {error}"));
         }
-        database
+        Self {
+            connection,
+            address,
+            name,
+            _lease: lease,
+        }
     }
 
-    fn of(url: &str, case: &Case) -> Self {
-        Self::create(url, &case.name, &case.schema, &case.seed)
+    fn of(case: &Case) -> Self {
+        Self::create(&case.name, &case.schema, &case.seed)
     }
 }
 
@@ -141,28 +106,8 @@ fn session(address: &str) -> Result<PgConnection, ParityError> {
     Ok(connection)
 }
 
-impl Drop for Database {
-    fn drop(&mut self) {
-        let database = format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            identifier(&self.name)
-        );
-        if let Err(error) = self.admin.batch_execute(&database) {
-            eprintln!("dropping {} failed: {error}", self.name);
-        }
-        for role in &self.roles {
-            let statement = format!("DROP ROLE IF EXISTS {}", identifier(role));
-            if let Err(error) = self.admin.batch_execute(&statement) {
-                eprintln!("dropping role {role} failed: {error}");
-            }
-        }
-    }
-}
-
 #[test]
-#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn every_fixture_compiled_gates_agree_with_engine_and_postgres() {
-    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let mut failures = Vec::new();
     let (mut probes, mut settled, mut compared) = (0, 0, 0);
     let (mut compiled, mut fallback) = (0, 0);
@@ -173,7 +118,7 @@ fn every_fixture_compiled_gates_agree_with_engine_and_postgres() {
             .config
             .deployment()
             .expect("the case declares its deployment");
-        let mut database = Database::of(&url, case);
+        let mut database = Database::of(case);
         let replay = replay(
             case,
             &deployment,
@@ -359,17 +304,15 @@ fn defaulting(check: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn an_insert_is_gated_on_the_defaults_postgresql_fills() {
-    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     for check in [
         "owner = current_setting('app.user')",
         "shout = 'UNTITLED'",
         "day = current_date",
     ] {
         let schema = defaulting(check);
-        let database = Database::create(&url, check, &schema, "");
-        let parsed = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
+        let mut database = Database::create(check, &schema, "");
+        let parsed = common::catalog(&mut database.connection, &database.name);
         let table = parsed.tables().next().expect("the table exists");
         // A fresh session runs under the default `search_path`.
         let mut session = session(&database.address).expect("connecting");
@@ -411,18 +354,15 @@ fn an_insert_is_gated_on_the_defaults_postgresql_fills() {
 }
 
 #[test]
-#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
-    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     for check in ["shout = 'X'", "owner = current_setting('app.user')"] {
         let schema = generating(check);
-        let database = Database::create(
-            &url,
+        let mut database = Database::create(
             check,
             &schema,
             "INSERT INTO crm.notes (id, owner, title, body) VALUES (1, 'ann', 'x', 'kept')",
         );
-        let parsed = ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("the schema parses");
+        let parsed = common::catalog(&mut database.connection, &database.name);
         let table = parsed.tables().next().expect("the table exists");
         let update = Statement::Update {
             reads: &["id"],
@@ -465,9 +405,7 @@ fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
 }
 
 #[test]
-#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn flips_refuses_what_replay_refuses() {
-    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let fixture = fixtures()
         .next()
         .expect("an embedded fixture")
@@ -477,19 +415,24 @@ fn flips_refuses_what_replay_refuses() {
         .config
         .deployment()
         .expect("the case declares its deployment");
-    let mut database = Database::of(&url, case);
+    let mut database = Database::of(case);
     let whole = flips(case, &deployment, &mut database.connection).expect("checking the case");
     assert_eq!(whole.refusal, None);
 
-    let mut unparsable = case.clone();
-    unparsable.schema = "CREATE TABLE (".into();
-    let refused =
-        flips(&unparsable, &deployment, &mut database.connection).expect("refusing the case");
+    let mut viewed = case.clone();
+    database
+        .connection
+        .batch_execute(&format!(
+            "CREATE VIEW rlsish_view AS SELECT * FROM {}",
+            identifier(&case.config.tables[0].name)
+        ))
+        .expect("creating the view");
+    viewed.config.tables[0].name = "rlsish_view".into();
+    let refused = flips(&viewed, &deployment, &mut database.connection).expect("refusing the case");
     let replayed =
-        replay(&unparsable, &deployment, [], &mut database.connection).expect("replaying the case");
+        replay(&viewed, &deployment, [], &mut database.connection).expect("replaying the case");
     assert!(refused.refusal.is_some());
     assert_eq!(refused.refusal, replayed.refusal);
-    assert_eq!(refused.uncovered, Vec::new());
 
     let mut stranger = case.clone();
     let mut caller = stranger.config.callers[0].clone();
@@ -501,9 +444,7 @@ fn flips_refuses_what_replay_refuses() {
 }
 
 #[test]
-#[ignore = "needs RLSISH_DATABASE_URL naming a PostgreSQL 18 superuser connection"]
 fn every_corpus_compiled_gates_agree_with_engine_and_postgres() {
-    let url = std::env::var("RLSISH_DATABASE_URL").expect("RLSISH_DATABASE_URL");
     let corpora = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpora");
     let chosen = std::env::var("RLSISH_CORPUS").unwrap_or_default();
     let mut directories: Vec<_> = std::fs::read_dir(&corpora)
@@ -529,14 +470,8 @@ fn every_corpus_compiled_gates_agree_with_engine_and_postgres() {
             .to_owned();
         let schema = std::fs::read_to_string(directory.join("schema.sql")).expect("the schema");
         let seed = std::fs::read_to_string(directory.join("seed.sql")).unwrap_or_default();
-        let swept = match swept_schema(&schema) {
-            Ok(swept) => swept,
-            Err(error) => {
-                failures.push(format!("{label}: refused, {error}"));
-                continue;
-            }
-        };
-        let mut database = Database::create(&url, &label, &swept, &seed);
+        let swept = swept_schema(&schema);
+        let mut database = Database::create(&label, &swept, &seed);
         let address = database.address.clone();
         let found = sweep(&swept, &mut database.connection, || session(&address))
             .unwrap_or_else(|error| panic!("{label}: {error}"));

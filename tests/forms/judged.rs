@@ -9,12 +9,16 @@ fn judged(
     use sql_traits::prelude::*;
     use sqlparser::ast::DataType;
 
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &format!(
+    let pool = pg_diesel::test_support::Pool::from_env(std::env::temp_dir())?;
+    let lease = pool.lease()?;
+    let docs_database = lease.create_database()?;
+    docs_database.apply(&format!(
         "CREATE ROLE app;
          CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, org INT);
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
          {sql}"
     ))?;
+    let database = docs_database.read(["public"])?;
     let deployment = Deployment::new(
         "app",
         ["app"],

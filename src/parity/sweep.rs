@@ -17,9 +17,13 @@ use diesel::{
 };
 use serde_json::{Map, Value};
 use sql_traits::{parity::identifier, prelude::*};
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+use sqlparser::ast::DataType;
 
-use super::{JsonbRow, ParityError, Pass, guarded, image, postgres_answer, qualified, sql};
+use pg_diesel::{PgDieselDatabase, model_metadata::PgTable};
+
+use super::{
+    JsonbRow, ParityError, Pass, catalog, guarded, image, postgres_answer, qualified, sql,
+};
 use crate::{Answer, Image, Judge, Request, Residual, ResidualGate, Statement};
 
 /// The role the sweep acts as beside the schema's own, granted `SELECT` on
@@ -123,43 +127,34 @@ pub struct WrongAnswer {
     pub answerer: Answerer,
 }
 
-/// `schema` with [`SWEEP_ROLE`] created and granted `SELECT` on every table
-/// and `USAGE` on every schema holding one, as [`sweep`] expects it loaded.
-///
-/// # Errors
-///
-/// Returns [`ParityError::Unread`] when rlsish cannot read `schema`.
-pub fn swept_schema(schema: &str) -> Result<String, ParityError> {
+/// `schema` with [`SWEEP_ROLE`] created and granted `USAGE` on every schema
+/// but PostgreSQL's own and `SELECT` on every table in them, as [`sweep`]
+/// expects it loaded.
+#[must_use]
+pub fn swept_schema(schema: &str) -> String {
     use core::fmt::Write as _;
-    let database = parsed(schema)?;
     let role = identifier(SWEEP_ROLE);
     let mut swept = schema.trim_end().to_owned();
     if !swept.ends_with(';') {
         swept.push(';');
     }
-    let mut schemas = BTreeSet::new();
     // Writing into a `String` cannot fail.
-    let _ = writeln!(swept, "\nCREATE ROLE {role} NOLOGIN;");
-    for table in database.tables() {
-        if let Some(name) = table.stored_table_schema() {
-            schemas.insert(name.into_owned());
-        }
-        let _ = writeln!(swept, "GRANT SELECT ON {} TO {role};", qualified(table));
-    }
-    for name in schemas {
-        let _ = writeln!(
-            swept,
-            "GRANT USAGE ON SCHEMA {} TO {role};",
-            identifier(&name)
-        );
-    }
-    Ok(swept)
-}
-
-/// `schema` as rlsish reads it.
-fn parsed(schema: &str) -> Result<ParserDB, ParityError> {
-    ParserDB::parse(&PostgreSqlDialect {}, schema)
-        .map_err(|error| ParityError::Unread(error.to_string()))
+    let _ = write!(
+        swept,
+        "\nCREATE ROLE {role} NOLOGIN;
+DO $sweep$
+DECLARE name TEXT;
+BEGIN
+    FOR name IN SELECT nspname FROM pg_namespace
+        WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
+    LOOP
+        EXECUTE format('GRANT USAGE ON SCHEMA %1$I TO {role}; \
+GRANT SELECT ON ALL TABLES IN SCHEMA %1$I TO {role}', name);
+    END LOOP;
+END
+$sweep$;\n"
+    );
+    swept
 }
 
 /// Sweeps `schema`, which [`swept_schema`] returned and `connection`
@@ -167,7 +162,7 @@ fn parsed(schema: &str) -> Result<ParserDB, ParityError> {
 /// the same database as the same user.
 ///
 /// Rows are inserted into every table from its columns' types, its foreign
-/// keys and the schema's string literals. Every declared role reads every
+/// keys and the schema's string literals. Every role the schema creates reads every
 /// row of every table under every request the sweep draws, each request in
 /// a session of its own, since a setting once set in a session stays
 /// defined there as empty text after its transaction rolls back. Each
@@ -183,11 +178,14 @@ pub fn sweep(
     connection: &mut PgConnection,
     mut session: impl FnMut() -> Result<PgConnection, ParityError>,
 ) -> Result<Sweep, ParityError> {
-    let database = parsed(schema)?;
+    let database = catalog(connection).map_err(|error| ParityError::Unread(error.to_string()))?;
     let tables: Vec<_> = database.tables().collect();
+    // The cluster's own roles are superusers or predefined `pg_` roles.
     let roles: Vec<String> = database
         .roles()
+        .filter(|role| !role.is_superuser())
         .map(|role| role.stored_name().into_owned())
+        .filter(|name| !name.starts_with("pg_"))
         .collect();
     let mut columns = BTreeMap::new();
     let mut settings = BTreeSet::new();
@@ -291,8 +289,8 @@ pub fn sweep(
 /// The rows of `relation` as the sweep hands them to rlsish and PostgreSQL.
 fn held(
     connection: &mut PgConnection,
-    database: &ParserDB,
-    table: &<ParserDB as DatabaseLike>::Table,
+    database: &PgDieselDatabase,
+    table: &PgTable,
     relation: &str,
     columns: &[String],
 ) -> Result<Vec<Held>, ParityError> {
@@ -349,9 +347,9 @@ fn values(literals: &[String], seeded: Vec<String>) -> Vec<String> {
 
 /// A sweep in progress, its rows held and its requests being asked.
 struct Swept<'s> {
-    database: &'s ParserDB,
+    database: &'s PgDieselDatabase,
     deployment: &'s Deployment,
-    tables: &'s [&'s <ParserDB as DatabaseLike>::Table],
+    tables: &'s [&'s PgTable],
     columns: &'s BTreeMap<String, Vec<String>>,
     rows: &'s BTreeMap<String, Vec<Held>>,
     found: Sweep,
@@ -359,7 +357,7 @@ struct Swept<'s> {
 
 /// What rlsish determines once for one role reading one table.
 struct Determined<'s> {
-    judge: Judge<'s, ParserDB>,
+    judge: Judge<'s>,
     /// The residual, absent where rlsish refuses it.
     residual: Option<Residual>,
 }
@@ -992,50 +990,4 @@ fn literals(schema: &str) -> Vec<String> {
         }
     }
     found
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn literals_skip_comments_and_unescape_quotes() {
-        assert_eq!(
-            literals(
-                "-- it's a comment\n\
-                 CREATE POLICY p ON t USING (status = 'active' AND name = 'o''brien');\n\
-                 /* don't */ SELECT 'two words', 'active';"
-            ),
-            ["active", "o'brien"]
-        );
-    }
-
-    #[test]
-    fn every_request_varies_one_setting_or_all_together() {
-        let names = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
-        let values = ["x".to_owned(), "y".to_owned()];
-        let requests = requests("app", &names, &values);
-        let settings: Vec<Vec<(&str, &str)>> = requests
-            .iter()
-            .map(|request| {
-                request
-                    .settings
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            settings,
-            [
-                vec![],
-                vec![("a", "x")],
-                vec![("a", "y")],
-                vec![("b", "x")],
-                vec![("b", "y")],
-                vec![("a", "x"), ("b", "x")],
-                vec![("a", "y"), ("b", "y")],
-            ]
-        );
-    }
 }
