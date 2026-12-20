@@ -14,14 +14,14 @@ use sql_traits::{
     prelude::*,
     utils::{
         identifier_resolution::{stored_ident_name, stored_identifier},
-        walk::{self, walk, walk_expressions, walk_expressions_mut},
+        walk::{self, walk, walk_expressions},
     },
 };
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
-    TableWithJoins, Value, Visitor,
+    ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement as SqlStatement, TableAlias,
+    TableFactor, TableWithJoins, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::{
@@ -748,6 +748,9 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     /// `conjunct` over the columns of `items[position]` and the session
     /// alone, each column bare and the helpers it calls inlined where they
     /// return a session expression, absent when it reads anything else.
+    ///
+    /// The row set an `IN` compares with, as [`Walk::row_set`] tells it, is
+    /// left as written.
     fn attributed(
         &self,
         mut conjunct: Expr,
@@ -755,21 +758,86 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
         position: usize,
         scope: Scope<'_, 'db, DB>,
     ) -> Result<Option<Expr>, Error> {
-        let mut failure = None;
-        let outcome = walk_expressions_mut(&mut conjunct, |expression| {
-            match self.session(expression, items, position, scope) {
-                Ok(true) => ControlFlow::Continue(()),
-                Ok(false) => ControlFlow::Break(()),
-                Err(error) => {
-                    failure = Some(error);
-                    ControlFlow::Break(())
-                }
-            }
-        });
-        if let Some(error) = failure {
-            return Err(error);
+        let mut attributing = Attributing {
+            walk: self,
+            items,
+            position,
+            scope,
+            row_sets: RowSets::default(),
+        };
+        match walk::walk_mut(&mut conjunct, &mut attributing) {
+            ControlFlow::Continue(()) => Ok(Some(conjunct)),
+            ControlFlow::Break(None) => Ok(None),
+            ControlFlow::Break(Some(error)) => Err(error),
         }
-        Ok(outcome.is_continue().then_some(conjunct))
+    }
+
+    /// Whether `query` returns the rows of the one call in its `FROM`, each
+    /// value it returns a column of those rows, the call's arguments reading
+    /// only the session and every helper it reaches reading no table.
+    fn row_set(&self, query: &Query, scope: Scope<'_, 'db, DB>) -> Result<bool, Error> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return Ok(false);
+        };
+        let [from] = select.from.as_slice() else {
+            return Ok(false);
+        };
+        let (name, arguments, alias) = match &from.relation {
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                alias,
+                ..
+            } => (name, args.args.as_slice(), alias.as_ref()),
+            TableFactor::Function {
+                name, args, alias, ..
+            } => (name, args.as_slice(), alias.as_ref()),
+            _ => return Ok(false),
+        };
+        if query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some()
+            || !from.joins.is_empty()
+            || select.selection.is_some()
+            || select.having.is_some()
+            || !matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
+            || !select
+                .projection
+                .iter()
+                .all(|item| returned(item, name, alias))
+        {
+            return Ok(false);
+        }
+        for argument in arguments {
+            let (FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(argument),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::Expr(argument),
+                ..
+            }) = argument
+            else {
+                return Ok(false);
+            };
+            if self.attributed(argument.clone(), &[], 0, scope)?.is_none() {
+                return Ok(false);
+            }
+        }
+        let Some(call) = WrittenCall::relation(&from.relation) else {
+            return Ok(false);
+        };
+        for function in self
+            .database
+            .functions_reached_by(call, IdentifierCase::AsWritten)?
+        {
+            if !self.reads_no_table(function)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Adds to `relevant` the `SELECT` gates `member`'s policies put on its
@@ -794,14 +862,13 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
     ) -> Result<(Vec<Read>, bool), Error> {
         let mut read: Vec<String> = pairs.iter().map(|(_, member)| member.clone()).collect();
         for condition in relevant.iter() {
-            let _ = walk_expressions(condition, |expression| {
-                if let Expr::Identifier(column) = expression
-                    && !read.contains(&column.value)
-                {
-                    read.push(column.value.clone());
-                }
-                ControlFlow::<()>::Continue(())
-            });
+            let _ = walk(
+                condition,
+                &mut MemberColumns {
+                    read: &mut read,
+                    row_sets: RowSets::default(),
+                },
+            );
         }
         let read: Vec<String> = read.iter().map(|name| quote_identifier(name)).collect();
         let read: Vec<&str> = read.iter().map(String::as_str).collect();
@@ -928,7 +995,7 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             }
             Expr::Exists { .. }
             | Expr::In {
-                target: InTarget::Subquery(_) | InTarget::Table { .. },
+                target: InTarget::Table { .. },
                 ..
             } => return Ok(false),
             Expr::Value(value) if matches!(value.value, Value::Placeholder(_)) => return Ok(false),
@@ -995,6 +1062,140 @@ impl<'db, DB: DatabaseLike> Walk<'db, DB> {
             pending.extend(function.referenced_functions(self.database)?);
         }
         Ok(true)
+    }
+}
+
+/// The queries a walk met as the row set an `IN` compares with, and how
+/// many of them it stands inside.
+#[derive(Default)]
+struct RowSets {
+    met: Vec<*const Query>,
+    inside: usize,
+}
+
+impl RowSets {
+    fn meet(&mut self, query: &Query) {
+        self.met.push(ptr::from_ref(query));
+    }
+
+    fn is_met(&self, query: &Query) -> bool {
+        self.met.iter().any(|met| ptr::eq(*met, query))
+    }
+
+    fn enter(&mut self, query: &Query) {
+        if self.is_met(query) {
+            self.inside += 1;
+        }
+    }
+
+    fn leave(&mut self, query: &Query) {
+        if self.is_met(query) {
+            self.inside -= 1;
+        }
+    }
+
+    const fn outside(&self) -> bool {
+        self.inside == 0
+    }
+}
+
+/// Hands every expression of a conjunct to [`Walk::session`] after its
+/// subexpressions, but for an `IN` comparing with a row set and the
+/// expressions of the row set, breaking with the error the walk raises or
+/// with `None` where the conjunct reads more than the item and the session.
+struct Attributing<'a, 'i, 's, 'db, DB: DatabaseLike> {
+    walk: &'a Walk<'db, DB>,
+    items: &'a [Item<'i>],
+    position: usize,
+    scope: Scope<'s, 'db, DB>,
+    row_sets: RowSets,
+}
+
+impl<DB: DatabaseLike> VisitorMut for Attributing<'_, '_, '_, '_, DB> {
+    type Break = Option<Error>;
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.row_sets.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.row_sets.leave(query);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.row_sets.outside()
+            && let Expr::In {
+                target: InTarget::Subquery(query),
+                ..
+            } = expression
+        {
+            match self.walk.row_set(query, self.scope) {
+                Ok(true) => self.row_sets.meet(query),
+                Ok(false) => return ControlFlow::Break(None),
+                Err(error) => return ControlFlow::Break(Some(error)),
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if !self.row_sets.outside()
+            || matches!(expression, Expr::In {
+                target: InTarget::Subquery(query),
+                ..
+            } if self.row_sets.is_met(query))
+        {
+            return ControlFlow::Continue(());
+        }
+        match self
+            .walk
+            .session(expression, self.items, self.position, self.scope)
+        {
+            Ok(true) => ControlFlow::Continue(()),
+            Ok(false) => ControlFlow::Break(None),
+            Err(error) => ControlFlow::Break(Some(error)),
+        }
+    }
+}
+
+/// Collects the member columns attributed conditions name, outside the row
+/// sets they compare with, which are the only subqueries attribution keeps
+/// as the target of an `IN`.
+struct MemberColumns<'r> {
+    read: &'r mut Vec<String>,
+    row_sets: RowSets,
+}
+
+impl Visitor for MemberColumns<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.row_sets.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.row_sets.leave(query);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if !self.row_sets.outside() {
+            return ControlFlow::Continue(());
+        }
+        match expression {
+            Expr::In {
+                target: InTarget::Subquery(query),
+                ..
+            } => self.row_sets.meet(query),
+            Expr::Identifier(column) if !self.read.contains(&column.value) => {
+                self.read.push(column.value.clone());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1455,6 +1656,39 @@ fn projection(query: &Query) -> Option<&Expr> {
             },
         ] => Some(expression),
         _ => None,
+    }
+}
+
+/// Whether `item` returns a column of the rows the call `name` writes in a
+/// `FROM` returns, as `*`, a name `alias` lists or a name qualified by the
+/// alias or, without one, by the call's name.
+fn returned(item: &SelectItem, name: &ObjectName, alias: Option<&TableAlias>) -> bool {
+    match item {
+        SelectItem::Wildcard(options) => *options == WildcardAdditionalOptions::default(),
+        SelectItem::UnnamedExpr(Expr::Identifier(column)) => {
+            let column = stored_ident_name(column);
+            alias.is_some_and(|alias| {
+                alias
+                    .columns
+                    .iter()
+                    .any(|listed| stored_ident_name(&listed.name) == column)
+            })
+        }
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+            let [qualifier, _] = parts.as_slice() else {
+                return false;
+            };
+            let qualifier = stored_ident_name(qualifier);
+            match alias {
+                Some(alias) => stored_ident_name(&alias.name) == qualifier,
+                None => name
+                    .0
+                    .last()
+                    .and_then(ObjectNamePart::as_ident)
+                    .is_some_and(|called| stored_ident_name(called) == qualifier),
+            }
+        }
+        _ => false,
     }
 }
 
@@ -2392,6 +2626,140 @@ mod tests {
             compared("team IN (SELECT team FROM members WHERE kind = 'staff')"),
             []
         );
+    }
+
+    const LINK_IDS: &str = "FROM jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) \
+                            AS link(namespace_id UUID, id UUID)";
+
+    fn link_grants() -> ParserDB {
+        ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE ROLE app;
+             CREATE TABLE links (namespace_id UUID, id UUID);
+             CREATE TABLE grants (resource_id UUID, grantee_namespace_id UUID, grantee_id UUID);
+             CREATE TABLE things (id INT PRIMARY KEY, resource_id UUID);
+             GRANT SELECT ON links, grants, things TO app;
+             CREATE FUNCTION link_ids() RETURNS TABLE (namespace_id UUID, id UUID)
+                 LANGUAGE sql STABLE AS $$ SELECT * FROM jsonb_to_recordset(
+                     current_setting('app.link_ids', true)::jsonb) AS link(namespace_id UUID, id UUID) $$;
+             CREATE FUNCTION linked() RETURNS TABLE (namespace_id UUID, id UUID)
+                 LANGUAGE sql STABLE AS $$ SELECT namespace_id, id FROM links $$;",
+        )
+        .expect("the schema parses")
+    }
+
+    /// The term of the filter on `things` through the grants whose grantee
+    /// is among `rows`.
+    fn link_grants_term(database: &ParserDB, rows: &str) -> Result<Term, Error> {
+        term(
+            database,
+            table(database, "things"),
+            &filter(&format!(
+                "resource_id IN (SELECT resource_id FROM grants \
+                 WHERE (grantee_namespace_id, grantee_id) IN ({rows}))"
+            )),
+            "app",
+        )
+    }
+
+    #[test]
+    fn a_term_keeps_a_member_condition_comparing_with_a_row_set_of_the_session() {
+        let database = link_grants();
+        let field = |name: &str| RowField {
+            name: name.into(),
+            data_type: DataType::Uuid,
+        };
+        let deployment = Deployment::new(
+            "app",
+            ["app"],
+            vec![
+                SessionSetting::value(
+                    "app.link_ids",
+                    SettingValue::RowSet {
+                        fields: vec![field("namespace_id"), field("id")],
+                    },
+                )
+                .expect("a row set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let namespace = "00000000-0000-0000-0000-000000000001";
+        let linked = "00000000-0000-0000-0000-000000000002";
+        let request = Request {
+            role: "app".into(),
+            settings: BTreeMap::from([(
+                "app.link_ids".into(),
+                format!(r#"[{{"namespace_id": "{namespace}", "id": "{linked}"}}]"#),
+            )]),
+        };
+        let grant: Image = [
+            ("resource_id".into(), Some(linked.into())),
+            ("grantee_namespace_id".into(), Some(namespace.into())),
+            ("grantee_id".into(), Some(linked.into())),
+        ]
+        .into_iter()
+        .collect();
+        for rows in [
+            format!("SELECT link.namespace_id, link.id {LINK_IDS}"),
+            format!("SELECT namespace_id, id {LINK_IDS}"),
+            format!("SELECT * {LINK_IDS}"),
+        ] {
+            let described = link_grants_term(&database, &rows)
+                .unwrap_or_else(|error| panic!("{rows}: {error:?}"));
+            assert_eq!(
+                described.pairs(),
+                [("resource_id".into(), "resource_id".into())]
+            );
+            let compared = described
+                .comparisons(&database, &deployment)
+                .unwrap_or_else(|error| panic!("{rows}: {error:?}"));
+            let [comparison] = compared.as_slice() else {
+                panic!("{rows}: one comparison in {compared:?}");
+            };
+            let ComparisonOperands::RowSet { columns } = comparison.operands() else {
+                panic!("{rows}: a row set in {comparison:?}");
+            };
+            let columns: Vec<(&str, &str)> = columns
+                .iter()
+                .map(|(column, field)| (column.column_name(), field.name.as_str()))
+                .collect();
+            assert_eq!(
+                columns,
+                [
+                    ("grantee_namespace_id", "namespace_id"),
+                    ("grantee_id", "id")
+                ],
+                "{rows}"
+            );
+            let concerns = described
+                .member()
+                .concerns(&database, &deployment, &request, &grant)
+                .unwrap_or_else(|error| panic!("{rows}: {error:?}"));
+            assert!(concerns, "{rows}");
+        }
+        let accessed =
+            link_grants_term(&database, "SELECT * FROM link_ids()").expect("a membership filter");
+        assert!(accessed.member().relevance().is_some());
+    }
+
+    #[test]
+    fn a_member_condition_comparing_with_rows_beyond_the_session_is_refused() {
+        let database = link_grants();
+        for refused in [
+            "SELECT namespace_id, id FROM links".to_owned(),
+            "SELECT * FROM linked()".to_owned(),
+            format!("SELECT link.namespace_id, grantee_id {LINK_IDS}"),
+            "SELECT * FROM jsonb_to_recordset(grantee_id::text::jsonb) \
+             AS link(namespace_id UUID, id UUID)"
+                .to_owned(),
+            format!("SELECT link.namespace_id, link.id {LINK_IDS} WHERE link.id = grantee_id"),
+        ] {
+            let described = link_grants_term(&database, &refused);
+            assert!(
+                matches!(described, Err(Error::NotATerm(_))),
+                "{refused}: {described:?}"
+            );
+        }
     }
 
     #[test]
