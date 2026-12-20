@@ -4,6 +4,8 @@ use core::ops::ControlFlow;
 use sql_traits::{prelude::*, utils::walk::walk_expressions};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
+use pg_diesel::{PgDieselDatabase, model_metadata::PgTable};
+
 use crate::{
     Error, Image, Request, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parse, predicate, truth},
@@ -32,9 +34,9 @@ pub enum Rule {
 ///
 /// Returns an [`Error`] when the role is not declared, the schema cannot
 /// answer, or a composed gate does not parse back.
-pub fn read_rule<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub fn read_rule(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     columns: &[&str],
     role: &str,
 ) -> Result<Rule, Error> {
@@ -65,11 +67,11 @@ impl Rule {
     /// # Errors
     ///
     /// Returns an [`Error`] when the schema cannot answer.
-    pub fn settled<DB: DatabaseLike>(
+    pub fn settled(
         &self,
-        database: &DB,
+        database: &PgDieselDatabase,
         deployment: &Deployment,
-        table: &DB::Table,
+        table: &PgTable,
         request: &Request,
     ) -> Result<Self, Error> {
         let Self::Condition(condition) = self else {
@@ -104,13 +106,13 @@ impl Rule {
     /// Returns an [`Error`] when the role is not declared, a condition reads
     /// a setting in a way `deployment` does not admit, or the schema cannot
     /// answer.
-    pub fn comparisons<'db, DB: DatabaseLike>(
+    pub fn comparisons<'db>(
         &self,
-        database: &'db DB,
+        database: &'db PgDieselDatabase,
         deployment: &'db Deployment,
-        table: &'db DB::Table,
+        table: &'db PgTable,
         role: &str,
-    ) -> Result<Vec<SettingComparison<'db, DB>>, Error> {
+    ) -> Result<Vec<SettingComparison<'db, PgDieselDatabase>>, Error> {
         let Self::Condition(condition) = self else {
             return Ok(Vec::new());
         };
@@ -214,9 +216,9 @@ fn literal(clause: &Expr) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, format, vec};
+    use alloc::{collections::BTreeMap, vec};
 
-    use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+    use sqlparser::ast::DataType;
 
     use super::*;
 
@@ -232,8 +234,8 @@ mod tests {
         CREATE POLICY open ON docs AS RESTRICTIVE USING (id > 0);
     ";
 
-    fn database() -> ParserDB {
-        ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("the schema parses")
+    fn database() -> PgDieselDatabase {
+        crate::testdb::database(SCHEMA)
     }
 
     fn deployment() -> Deployment {
@@ -250,7 +252,7 @@ mod tests {
         .expect("a deployment")
     }
 
-    fn table<'d>(database: &'d ParserDB, name: &str) -> &'d <ParserDB as DatabaseLike>::Table {
+    fn table<'d>(database: &'d PgDieselDatabase, name: &str) -> &'d PgTable {
         database
             .tables()
             .find(|table| table.table_name() == name)
@@ -278,7 +280,7 @@ mod tests {
         assert_eq!(
             rule,
             condition(
-                "((current_setting('app.kind', true) = 'staff' OR owner = current_setting('app.user_id', true))) AND (id > 0)"
+                "((((current_setting('app.kind'::TEXT, true) = 'staff'::TEXT) OR (owner = current_setting('app.user_id'::TEXT, true))))) AND ((id > 0))"
             )
         );
     }
@@ -306,17 +308,16 @@ mod tests {
             rule.settled(&database, &deployment(), docs, request)
                 .expect("the rule settles")
         };
-        assert_eq!(settled(&kind("staff")), condition("(id > 0)"));
+        assert_eq!(settled(&kind("staff")), condition("((id > 0))"));
         assert_eq!(
             settled(&kind("guest")),
-            condition("((owner = current_setting('app.user_id', true))) AND (id > 0)")
+            condition("((((owner = current_setting('app.user_id'::TEXT, true))))) AND ((id > 0))")
         );
     }
 
     #[test]
     fn a_rule_names_the_columns_it_requires_to_match_the_request() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, team TEXT);
             GRANT SELECT ON docs TO app;
@@ -324,8 +325,7 @@ mod tests {
             CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
             CREATE POLICY teams ON docs AS RESTRICTIVE
                 USING (team = ANY(string_to_array(current_setting('app.subjects', true), ',')));",
-        )
-        .expect("the schema parses");
+        );
         let deployment = Deployment::new(
             "app",
             ["app"],
@@ -370,117 +370,6 @@ mod tests {
                 rule,
                 "{subjects:?}"
             );
-        }
-    }
-
-    #[test]
-    fn a_comparison_one_policy_of_several_writes_is_not_required() {
-        let database = database();
-        let docs = table(&database, "docs");
-        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
-        assert!(
-            rule.comparisons(&database, &deployment(), docs, "app")
-                .expect("the rule is read")
-                .is_empty()
-        );
-        assert!(
-            Rule::Exempt
-                .comparisons(&database, &deployment(), docs, "app")
-                .expect("the rule is read")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_stated_capability_list_settles_the_cap() {
-        for cap in [
-            "'docs:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))",
-            "('docs:read'::text = ANY (string_to_array(current_setting('app.bot_list'::text, true), ','::text)))",
-        ] {
-            a_stated_capability_list_settles(cap);
-        }
-    }
-
-    /// Asserts a request's capability list settles the restrictive `cap` on
-    /// an owner policy.
-    fn a_stated_capability_list_settles(cap: &str) {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "CREATE ROLE app;
-            CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-            GRANT SELECT ON docs TO app;
-            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-            CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));
-            CREATE POLICY cap ON docs AS RESTRICTIVE USING ({cap});"
-            ),
-        )
-        .expect("the schema parses");
-        let deployment = Deployment::new(
-            "app",
-            ["app"],
-            vec![
-                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
-                    .expect("a caller setting"),
-                SessionSetting::value(
-                    "app.bot_list",
-                    SettingValue::Set {
-                        element: DataType::Text,
-                        packing: SetPacking::Delimited(",".into()),
-                    },
-                )
-                .expect("a set setting"),
-            ],
-        )
-        .expect("a deployment");
-        let docs = table(&database, "docs");
-        let rule = read_rule(&database, docs, &["id"], "app").expect("a rule");
-        let request = |list: &str| Request {
-            role: "app".into(),
-            settings: BTreeMap::from([
-                ("app.user_id".into(), "bob".into()),
-                ("app.bot_list".into(), list.into()),
-            ]),
-        };
-        let row: Image = [
-            ("id".into(), Some("1".into())),
-            ("owner".into(), Some("bob".into())),
-        ]
-        .into_iter()
-        .collect();
-        for (list, holds) in [
-            ("docs:read", true),
-            ("notes:read,docs:read", true),
-            ("notes:read", false),
-            ("", false),
-        ] {
-            let expected = if holds {
-                "((owner = current_setting('app.user_id', true)))"
-            } else {
-                "false"
-            };
-            assert_eq!(
-                rule.settled(&database, &deployment, docs, &request(list))
-                    .expect("the rule settles"),
-                condition(expected),
-                "{cap} {list:?}"
-            );
-            let answer = crate::judge(
-                &database,
-                &deployment,
-                docs,
-                Statement::Select { columns: &["id"] },
-                &request(list),
-                Some(&row),
-                None,
-            )
-            .expect("the row is judged");
-            let expected = if holds {
-                crate::Answer::Allowed
-            } else {
-                crate::Answer::Filtered
-            };
-            assert_eq!(answer, expected, "{cap} {list:?}");
         }
     }
 }

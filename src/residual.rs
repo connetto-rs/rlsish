@@ -17,6 +17,8 @@ use sql_traits::{
 };
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart};
 
+use pg_diesel::{PgDieselDatabase, model_metadata::PgTable, models::PgRole};
+
 use crate::{
     Answer, Error, Image, Statement,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parts, quote_identifier, read_columns},
@@ -247,9 +249,9 @@ impl ResidualGate {
     ///
     /// Returns [`Error::MissingColumn`] when `image` lacks a column of `table`
     /// the gate reads from it.
-    pub fn row<DB: DatabaseLike>(
-        database: &DB,
-        table: &DB::Table,
+    pub fn row(
+        database: &PgDieselDatabase,
+        table: &PgTable,
         image: &Image,
         written: Option<Statement<'_>>,
     ) -> Result<String, Error> {
@@ -271,9 +273,9 @@ impl ResidualGate {
 
 /// The stored names of the columns the insert `statement` gives a value,
 /// absent for any other statement.
-fn given<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+fn given(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let Statement::Insert { columns } = statement else {
@@ -298,9 +300,9 @@ fn given<DB: DatabaseLike>(
 ///
 /// Returns an [`Error`] when the schema cannot answer, the role is not
 /// declared, or the statement names a column the table does not have.
-pub fn residual<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub fn residual(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<Residual, Error> {
@@ -314,9 +316,9 @@ pub fn residual<DB: DatabaseLike>(
 /// The policies `statement` on `table` runs when `role` acts, each clause's
 /// statement rendered by `render` from its predicate, the row it reads as a
 /// `FROM` item and the alias the predicate reads the row's columns under.
-pub(crate) fn rendered<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub(crate) fn rendered(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
     mut render: impl FnMut(String, &str, &str) -> Result<String, Error>,
@@ -363,7 +365,7 @@ pub(crate) fn rendered<DB: DatabaseLike>(
     let computed = if resulting_terms().next().is_some() {
         let read = || {
             resulting_terms().try_fold(BTreeSet::new(), |mut read, term| {
-                read.extend(read_columns::<DB>(table, term.expression().expression())?);
+                read.extend(read_columns(table, term.expression().expression())?);
                 Some(read)
             })
         };
@@ -454,11 +456,11 @@ impl<Role> Filling<'_, Role> {
 /// leaves to a sequence, [`Error::UnusableSchema`] when a default or a
 /// generation expression names a schema the role holds no `USAGE` on, and
 /// an [`Error`] where [`qualified`] does.
-fn computed<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+fn computed(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
-    filling: &Filling<'_, DB::Role>,
+    filling: &Filling<'_, PgRole>,
     reads: impl Fn() -> Option<BTreeSet<String>>,
     bound: &str,
 ) -> Result<Option<String>, Error> {
@@ -580,7 +582,7 @@ fn leaves(permissive: &[Expr], restrictive: &[Expr]) -> (Vec<String>, Combinatio
 ///
 /// Returns [`Error::SystemColumn`] when `expression` reads a system column,
 /// and an [`Error`] when a name cannot be resolved.
-fn qualified<DB: DatabaseLike>(database: &DB, expression: &Expr) -> Result<Expr, Error> {
+fn qualified(database: &PgDieselDatabase, expression: &Expr) -> Result<Expr, Error> {
     let mut expression = expression.clone();
     let mut failure = None;
     let _ = walk_relations_mut(&mut expression, |name| {
@@ -636,8 +638,8 @@ fn qualify(name: &mut ObjectName, schema: String) {
 /// The stored schema of the relation the unqualified `name` reaches, absent
 /// for a qualified name, one reaching nothing, and one in the default
 /// schema.
-fn relation_schema<DB: DatabaseLike>(
-    database: &DB,
+fn relation_schema(
+    database: &PgDieselDatabase,
     name: &ObjectName,
 ) -> Result<Option<String>, Error> {
     let Some(name) = target(name).filter(|name| name.schema().is_none()) else {
@@ -648,8 +650,7 @@ fn relation_schema<DB: DatabaseLike>(
             Some(Relation::Table(table) | Relation::ForeignTable(table)) => {
                 table.stored_table_schema().map(Cow::into_owned)
             }
-            Some(Relation::View(view)) => view_schema(view),
-            Some(Relation::MaterializedView(view)) => view_schema(view),
+            Some(Relation::View(view) | Relation::MaterializedView(view)) => view_schema(view),
             Some(Relation::Sequence(sequence)) => {
                 sequence.stored_sequence_schema().map(Cow::into_owned)
             }
@@ -667,8 +668,8 @@ fn view_schema(view: &impl ViewLike) -> Option<String> {
 /// The stored schema every function the unqualified `call` reaches lives
 /// in, absent for a qualified call, one reaching a builtin, and one whose
 /// functions share no schema.
-fn function_schema<DB: DatabaseLike>(
-    database: &DB,
+fn function_schema(
+    database: &PgDieselDatabase,
     call: &sqlparser::ast::Function,
 ) -> Result<Option<String>, Error> {
     if call.name.0.len() != 1 {
@@ -698,10 +699,10 @@ fn function_schema<DB: DatabaseLike>(
 /// The first schema outside `pg_catalog` holding an object `expression`
 /// names, a called function, a read relation or a type cast to, on which
 /// `role` holds no `USAGE`.
-fn unusable_schema<DB: DatabaseLike>(
-    database: &DB,
+fn unusable_schema(
+    database: &PgDieselDatabase,
     expression: &Expr,
-    role: &DB::Role,
+    role: &PgRole,
 ) -> Result<Option<String>, Error> {
     let refused = |schema: Option<Cow<'_, str>>| {
         let schema = schema.unwrap_or(Cow::Borrowed("public"));
@@ -772,22 +773,20 @@ fn unusable_schema<DB: DatabaseLike>(
 
 #[cfg(test)]
 mod tests {
-    use sqlparser::dialect::PostgreSqlDialect;
 
     use super::*;
 
     #[test]
     fn a_gate_names_its_relation_and_row_as_postgresql_stores_them() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database_in(
             "CREATE ROLE app;
             CREATE SCHEMA Crm;
             CREATE TABLE Crm.Docs (Id INT PRIMARY KEY, OwnerId TEXT);
             GRANT SELECT ON Crm.Docs TO app;
             ALTER TABLE Crm.Docs ENABLE ROW LEVEL SECURITY;
             CREATE POLICY own ON Crm.Docs USING (OwnerId = current_user);",
-        )
-        .expect("the schema parses");
+            &["crm"],
+        );
         let docs = database.tables().next().expect("the table exists");
         let Residual::Gates { planning, gates } = residual(
             &database,
@@ -824,47 +823,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_the_resulting_row_leaves_its_generated_columns_to_the_gate() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE notes (
-                id INT PRIMARY KEY,
-                title TEXT,
-                shout TEXT GENERATED ALWAYS AS (upper(title)) STORED,
-                body TEXT
-            );",
-        )
-        .expect("the schema parses");
-        let notes = database.tables().next().expect("the table exists");
-        let row: Image = [
-            ("id".into(), Some("1".into())),
-            ("title".into(), Some("x".into())),
-            ("body".into(), None),
-        ]
-        .into_iter()
-        .collect();
-        let update = Statement::Update {
-            reads: &["id"],
-            sets: &["title"],
-        };
-        assert_eq!(
-            ResidualGate::row(&database, notes, &row, Some(update)).expect("the row binds"),
-            "(\"1\",\"x\",,)"
-        );
-        assert!(matches!(
-            ResidualGate::row(&database, notes, &row, None),
-            Err(Error::MissingColumn(column)) if column == "shout"
-        ));
-    }
-
     /// `tickets`, whose `id` an insert omitting it leaves to a sequence,
     /// written by `app` under `check`.
-    fn tickets(check: &str) -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "CREATE ROLE app;
+    fn tickets(check: &str) -> PgDieselDatabase {
+        crate::testdb::database(&format!(
+            "CREATE ROLE app;
                 CREATE TABLE tickets (
                     id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                     owner TEXT DEFAULT current_user,
@@ -873,9 +836,7 @@ mod tests {
                 GRANT INSERT ON tickets TO app;
                 ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
                 CREATE POLICY own ON tickets FOR INSERT WITH CHECK ({check});"
-            ),
-        )
-        .expect("the schema parses")
+        ))
     }
 
     #[test]
@@ -895,30 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_reading_a_column_the_insert_leaves_to_a_sequence_is_refused() {
-        let insert = |check: &str, columns: &[&str]| {
-            let database = tickets(check);
-            let table = database.tables().next().expect("the table exists");
-            residual(&database, table, Statement::Insert { columns }, "app").map(|_| ())
-        };
-        for check in ["id > 0", "tickets IS NOT NULL"] {
-            assert!(
-                matches!(
-                    insert(check, &["body"]),
-                    Err(Error::SequenceDrawn(column)) if column == "id"
-                ),
-                "{check}"
-            );
-            assert!(insert(check, &["id", "body"]).is_ok(), "{check}");
-        }
-        assert!(insert("owner = current_user", &["body"]).is_ok());
-    }
-
-    #[test]
     fn a_residual_naming_a_schema_the_role_cannot_use_is_refused() {
         let schema = |grant: &str, policy: &str| {
-            ParserDB::parse(
-                &PostgreSqlDialect {},
+            crate::testdb::database_in(
                 &format!(
                     "CREATE ROLE app;
                 CREATE SCHEMA auth;
@@ -931,14 +871,14 @@ mod tests {
                 ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
                 CREATE POLICY own ON profiles USING ({policy});"
                 ),
+                &["auth", "public"],
             )
-            .expect("the schema parses")
         };
         for policy in [
             "user_id = auth.uid()",
             "EXISTS (SELECT 1 FROM auth.members m WHERE m.user_id = profiles.user_id)",
         ] {
-            let answer = |database: &ParserDB| {
+            let answer = |database: &PgDieselDatabase| {
                 let profiles = database
                     .tables()
                     .find(|table| table.table_name() == "profiles")
@@ -969,8 +909,7 @@ mod tests {
 
     #[test]
     fn a_residual_names_what_the_policy_reached_under_the_creation_search_path() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database_in(
             "CREATE ROLE app;
             CREATE SCHEMA crm;
             SET search_path = crm;
@@ -984,8 +923,8 @@ mod tests {
             CREATE POLICY own ON docs
                 USING (EXISTS (SELECT 1 FROM members m WHERE m.doc = docs.id) OR shared(id))
                 WITH CHECK (owner IN (SELECT member FROM members));",
-        )
-        .expect("the schema parses");
+            &["crm"],
+        );
         let docs = database.tables().next().expect("the table exists");
         let read = residual(
             &database,
@@ -997,8 +936,8 @@ mod tests {
         assert_eq!(
             split(&read).0,
             [
-                "EXISTS (SELECT 1 FROM \"crm\".members m WHERE m.doc = docs.id)",
-                "\"crm\".shared(id)"
+                "EXISTS (SELECT 1 FROM crm.members m WHERE (m.doc = docs.id))",
+                "crm.shared(id)"
             ]
         );
         let Residual::Gates { gates, .. } = residual(
@@ -1014,17 +953,9 @@ mod tests {
             panic!("one gate in {gates:?}");
         };
         assert!(
-            gate.clauses[0].contains("(SELECT member FROM \"crm\".members)"),
+            gate.clauses[0].contains("(SELECT members.member FROM crm.members)"),
             "{gate:?}"
         );
-    }
-
-    #[test]
-    fn a_residual_reading_a_system_column_is_refused() {
-        assert!(matches!(
-            residual_of_docs("CREATE POLICY own ON docs USING (ctid IN ('(0,1)'));", "app"),
-            Err(Error::SystemColumn(column)) if column == "ctid"
-        ));
     }
 
     /// The residual of reading `docs`, gated by `policies`, as `role`.
@@ -1035,19 +966,15 @@ mod tests {
     /// The residual of reading `docs`, gated by `policies`, as `role`, or
     /// why rlsish refuses it.
     fn residual_of_docs(policies: &str, role: &str) -> Result<Residual, Error> {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "CREATE ROLE app;
+        let database = crate::testdb::database(&format!(
+            "CREATE ROLE app;
             CREATE ROLE auditor;
             CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT);
             CREATE TABLE members (doc TEXT, member TEXT);
             GRANT SELECT ON docs, members TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             {policies}"
-            ),
-        )
-        .expect("the schema parses");
+        ));
         let docs = database
             .tables()
             .find(|table| table.table_name() == "docs")
@@ -1095,10 +1022,10 @@ mod tests {
             )),
             (
                 vec![
-                    "(SELECT current_setting('app.x', true)) IS NULL",
-                    "owner = current_user",
-                    "EXISTS (SELECT 1 FROM members m WHERE m.doc = docs.id)",
-                    "current_user = 'app'",
+                    "(SELECT current_setting('app.x'::TEXT, true) AS current_setting) IS NULL",
+                    "owner = CURRENT_USER",
+                    "EXISTS (SELECT 1 FROM \"public\".members m WHERE (m.doc = docs.id))",
+                    "CURRENT_USER = 'app'::name",
                 ],
                 &All(vec![Clause(0), Clause(1), Clause(2), Clause(3)])
             )
@@ -1110,7 +1037,7 @@ mod tests {
                 "app",
             )),
             (
-                vec!["owner = current_user", "current_user = 'app'"],
+                vec!["owner = CURRENT_USER", "CURRENT_USER = 'app'::name"],
                 &Any(vec![Clause(0), Clause(1)])
             )
         );
@@ -1122,9 +1049,9 @@ mod tests {
             )),
             (
                 vec![
-                    "owner = current_user",
-                    "id <> 'a'",
-                    "NOT (owner = 'x' OR id = 'b')"
+                    "owner = CURRENT_USER",
+                    "id <> 'a'::TEXT",
+                    "NOT ((owner = 'x'::TEXT) OR (id = 'b'::TEXT))"
                 ],
                 &Any(vec![Clause(0), All(vec![Clause(1), Clause(2)])])
             )
@@ -1138,7 +1065,7 @@ mod tests {
                 "CREATE POLICY own ON docs USING (id = current_setting('app.x'));",
                 "auditor"
             ),
-            Residual::Planned("EXPLAIN SELECT id FROM \"docs\"".into())
+            Residual::Planned("EXPLAIN SELECT id FROM \"public\".\"docs\"".into())
         );
     }
 

@@ -1,7 +1,9 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use core::{borrow::Borrow, ops::ControlFlow};
 
-use sql_traits::{prelude::*, utils::walk::walk_expressions_mut};
+use sql_traits::utils::walk::walk_expressions_mut;
+
+use pg_diesel::{PgDieselDatabase, model_metadata::PgTable};
 
 use crate::{
     Answer, Error, Request, ResidualGate, Statement,
@@ -187,9 +189,9 @@ fn value<'r>(request: &'r Request, name: &str) -> Option<&'r str> {
 ///
 /// Returns an [`Error`] where [`residual`](crate::residual) and
 /// [`reads`](crate::reads) do.
-pub fn set_residual<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub fn set_residual(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<SetResidual, Error> {
@@ -265,8 +267,7 @@ fn column(position: usize) -> String {
 mod tests {
     use alloc::collections::BTreeMap;
 
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sql_traits::prelude::*;
 
     use super::*;
 
@@ -282,8 +283,7 @@ mod tests {
 
     #[test]
     fn watchers_group_by_the_settings_postgres_reads_on_its_own() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE members (team TEXT NOT NULL, user_id TEXT NOT NULL, tenant TEXT NOT NULL);
              CREATE TABLE items (id INT PRIMARY KEY, team TEXT NOT NULL, owner TEXT NOT NULL);
@@ -298,8 +298,7 @@ mod tests {
                      WHERE user_id = current_setting('app.user_id', true)));
              GRANT SELECT ON members, items TO app;
              GRANT EXECUTE ON FUNCTION subjects() TO app;",
-        )
-        .expect("the schema parses");
+        );
         let items = database
             .tables()
             .find(|table| table.table_name() == "items")

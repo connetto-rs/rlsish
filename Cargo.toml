@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["std"]
-std = ["sql-traits/std", "sqlparser/std", "sql-predicate-vm/std"]
+std = ["sql-traits/std", "sqlparser/std"]
 # rlsish as an rls-parity engine, answering a case's probes on its seeded PostgreSQL database.
 parity = ["std", "sql-traits/parity-fixtures", "dep:diesel", "dep:serde_json"]
 # Stores and reloads what rlsish determines from a schema.
@@ -21,7 +21,8 @@ diesel = { version = "2.4.0", features = ["postgres", "serde_json"], optional = 
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
-sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", rev = "9ed5841", default-features = false }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", branch = "main" }
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18"] }
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
 thiserror = { version = "2", default-features = false }
 
@@ -40,11 +41,14 @@ required-features = ["parity"]
 
 [dev-dependencies]
 criterion = "0.8"
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
 serde = "1"
 serde_json = "1.0.154"
 
 [patch.crates-io]
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "main" }
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
+sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 
 [lints.rust]
 unsafe_code = "forbid"

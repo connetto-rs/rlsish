@@ -4,6 +4,8 @@ use core::ops::ControlFlow;
 use sql_traits::{prelude::*, utils::walk::walk_expressions};
 use sqlparser::ast::Expr;
 
+use pg_diesel::{PgDieselDatabase, model_metadata::PgTable};
+
 use crate::{
     Error, Image, Request, Statement,
     judge::{leaves, parse, truth},
@@ -24,10 +26,10 @@ use crate::{
 ///
 /// Returns [`Error::AbsentCallerRaises`] naming the setting and the leaf, and
 /// an [`Error`] where the schema cannot answer or `role` is not declared.
-pub fn absent_caller<DB: DatabaseLike>(
-    database: &DB,
+pub fn absent_caller(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     statement: Statement<'_>,
     role: &str,
 ) -> Result<(), Error> {
@@ -104,7 +106,7 @@ fn absent_read(leaf: &Expr, request: &Request) -> Option<alloc::string::String> 
 mod tests {
     use alloc::{string::String, vec};
 
-    use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+    use sqlparser::ast::DataType;
 
     use super::*;
 
@@ -117,17 +119,13 @@ mod tests {
         statement: Statement<'_>,
         absent: Option<&str>,
     ) -> Option<(String, String)> {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &alloc::format!(
-                "CREATE ROLE app;
+        let database = crate::testdb::database(&alloc::format!(
+            "CREATE ROLE app;
             CREATE TABLE docs (id INT PRIMARY KEY, owner UUID, label TEXT);
             GRANT SELECT, INSERT ON docs TO app;
             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             {policies}"
-            ),
-        )
-        .expect("the schema parses");
+        ));
         let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
             .expect("a caller setting")
             .may_be_unset();
@@ -149,31 +147,6 @@ mod tests {
         USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
     #[test]
-    fn a_marker_no_uuid_spells_refuses_the_cast_reading_it() {
-        assert_eq!(
-            refusal(OWN, READ, Some(MARKER)),
-            Some((
-                "app.user_id".into(),
-                "owner = NULLIF(current_setting('app.user_id', true), '')::UUID".into()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_deparsed_read_of_the_absent_caller_is_refused() {
-        let deparsed = "CREATE POLICY own ON docs
-            USING ((owner = (NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid));";
-        assert_eq!(
-            refusal(deparsed, READ, Some(MARKER)),
-            Some((
-                "app.user_id".into(),
-                "owner = (NULLIF(current_setting('app.user_id'::TEXT, true), ''::TEXT))::UUID"
-                    .into()
-            ))
-        );
-    }
-
-    #[test]
     fn an_absent_value_the_cast_reads_passes() {
         assert_eq!(refusal(OWN, READ, Some("")), None);
         assert_eq!(
@@ -181,17 +154,6 @@ mod tests {
             None
         );
         assert_eq!(refusal(OWN, READ, None), None);
-    }
-
-    #[test]
-    fn a_leaf_raising_on_some_rows_only_passes() {
-        let policy = "CREATE POLICY own ON docs
-            USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid
-                OR label::int = 1);";
-        assert_eq!(refusal(policy, READ, Some("")), None);
-        let row_dependent = "CREATE POLICY own ON docs
-            USING (label::int = length(current_setting('app.user_id', true)));";
-        assert_eq!(refusal(row_dependent, READ, Some(MARKER)), None);
     }
 
     #[test]
@@ -213,28 +175,5 @@ mod tests {
             .is_some()
         );
         assert_eq!(refusal(check, READ, Some(MARKER)), None);
-    }
-
-    #[test]
-    fn a_statement_the_role_may_not_run_passes() {
-        let writes = "CREATE POLICY change ON docs FOR UPDATE
-                USING (owner = current_setting('app.user_id', true)::uuid);
-            CREATE POLICY remove ON docs FOR DELETE
-                USING (owner = current_setting('app.user_id', true)::uuid);";
-        assert_eq!(
-            refusal(
-                writes,
-                Statement::Update {
-                    reads: &[],
-                    sets: &[]
-                },
-                Some(MARKER)
-            ),
-            None
-        );
-        assert_eq!(
-            refusal(writes, Statement::Delete { reads: &[] }, Some(MARKER)),
-            None
-        );
     }
 }

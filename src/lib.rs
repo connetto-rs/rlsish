@@ -14,6 +14,8 @@ mod request;
 mod residual;
 mod rule;
 mod set;
+#[cfg(test)]
+mod testdb;
 
 #[cfg(feature = "parity")]
 pub mod parity;
