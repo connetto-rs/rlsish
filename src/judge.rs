@@ -1051,7 +1051,7 @@ fn setting_pins(request: &Request) -> Result<Vec<Expr>, Error> {
 /// The stored names of the columns of `table` that `expression` names,
 /// absent where it may read the whole row, naming the table itself or a
 /// wildcard.
-fn read_columns<DB: DatabaseLike>(
+pub(crate) fn read_columns<DB: DatabaseLike>(
     table: &DB::Table,
     expression: &Expr,
 ) -> Option<BTreeSet<String>> {

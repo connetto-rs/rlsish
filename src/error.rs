@@ -73,6 +73,10 @@ pub enum Error {
     /// lacks.
     #[error("the residual reads system column `{0}`, which the bound row lacks")]
     SystemColumn(String),
+    /// A gate reads a column an insert leaves to a sequence, whose value
+    /// PostgreSQL draws only as it writes the row.
+    #[error("the residual reads column `{0}`, which the insert leaves to a sequence")]
+    SequenceDrawn(String),
     /// A [`Judge`](crate::Judge) is asked for a request acting as another
     /// role than the one it was prepared for.
     #[error("the judge is prepared for role `{prepared}`, not `{requested}`")]

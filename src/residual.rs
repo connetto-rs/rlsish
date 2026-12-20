@@ -1,5 +1,6 @@
 use alloc::{
-    borrow::Cow,
+    borrow::{Cow, ToOwned},
+    collections::BTreeSet,
     format,
     string::{String, ToString},
     vec,
@@ -18,7 +19,7 @@ use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNa
 
 use crate::{
     Answer, Error, Image, Statement,
-    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parts, quote_identifier},
+    judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE, parts, quote_identifier, read_columns},
     reads::target,
 };
 
@@ -235,10 +236,12 @@ fn rank(answer: &Answer) -> (u8, Option<&str>) {
 
 impl ResidualGate {
     /// `image` as the statement of a gate reading it binds it to `$1`, the
-    /// resulting row when `resulting` and else the existing row.
+    /// row `written` leaves behind, or the existing row where `written` is
+    /// absent.
     ///
-    /// A gate reading the resulting row computes each generated column from
-    /// the others, as PostgreSQL does on write, so `image` need not carry it.
+    /// A gate reading the resulting row fills each column an insert omits
+    /// from its default and then computes each generated column, as
+    /// PostgreSQL does on write, so `image` need carry neither.
     ///
     /// # Errors
     ///
@@ -248,13 +251,44 @@ impl ResidualGate {
         database: &DB,
         table: &DB::Table,
         image: &Image,
-        resulting: bool,
+        written: Option<Statement<'_>>,
     ) -> Result<String, Error> {
+        let given = written
+            .map(|statement| given(database, table, statement))
+            .transpose()?
+            .flatten();
         image.composite(table.columns(database)?.map(|column| {
-            (!resulting || column.generation_expression().is_none())
-                .then(|| column.stored_column_name())
+            let name = column.stored_column_name();
+            let bound = written.is_none()
+                || (column.generation_expression().is_none()
+                    && given
+                        .as_ref()
+                        .is_none_or(|given| given.contains(name.as_ref())));
+            bound.then_some(name)
         }))
     }
+}
+
+/// The stored names of the columns the insert `statement` gives a value,
+/// absent for any other statement.
+fn given<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    statement: Statement<'_>,
+) -> Result<Option<BTreeSet<String>>, Error> {
+    let Statement::Insert { columns } = statement else {
+        return Ok(None);
+    };
+    columns
+        .iter()
+        .map(|name| {
+            table
+                .column(name, database, IdentifierCase::AsWritten)?
+                .map(|column| column.stored_column_name().into_owned())
+                .ok_or_else(|| Error::UnknownColumn((*name).into()))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// The policies `statement` on `table` runs when `role` acts, as statements
@@ -320,8 +354,25 @@ pub(crate) fn rendered<DB: DatabaseLike>(
         }
     }
     let bound = format!("(SELECT (CAST($1 AS {relation})).*)");
-    let computed = if gates.iter().any(|gate| gate.row() != RowVersion::Existing) {
-        computed(database, table, role, &bound, &name)?
+    let resulting_terms = || {
+        gates
+            .iter()
+            .filter(|gate| gate.row() != RowVersion::Existing)
+            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+    };
+    let computed = if resulting_terms().next().is_some() {
+        let read = || {
+            resulting_terms().try_fold(BTreeSet::new(), |mut read, term| {
+                read.extend(read_columns::<DB>(table, term.expression().expression())?);
+                Some(read)
+            })
+        };
+        let filling = Filling {
+            role,
+            relation: &relation,
+            alias: &name,
+        };
+        computed(database, table, statement, &filling, read, &bound)?
     } else {
         None
     };
@@ -367,37 +418,101 @@ pub(crate) fn rendered<DB: DatabaseLike>(
     })
 }
 
-/// The resulting row as the gates read it, `bound` with each generated
-/// column of `table` computed from the others under `alias` as PostgreSQL
-/// computes it on write, absent for a table generating none.
+/// How the gates on the resulting row read it, as the acting `role`, a row
+/// of `relation` under `alias`.
+struct Filling<'f, Role> {
+    role: &'f Role,
+    relation: &'f str,
+    alias: &'f str,
+}
+
+impl<Role> Filling<'_, Role> {
+    /// `source` read under the alias as `relation`'s row of `values`, each
+    /// cast to its column's type as PostgreSQL casts a written value.
+    fn row(&self, values: &[String], source: &str) -> String {
+        format!(
+            "(SELECT (CAST(ROW({}) AS {})).* FROM {source} AS {})",
+            values.join(", "),
+            self.relation,
+            self.alias
+        )
+    }
+}
+
+/// The resulting row as the gates of `statement` read it, `bound` with each
+/// column an insert omits filled from its default and then each generated
+/// column computed from the others, as PostgreSQL fills them on write,
+/// absent where nothing is filled.
+///
+/// A column the insert leaves to a sequence stays `NULL` where no gate reads
+/// it, `reads` giving the columns the gates read, absent where they may read
+/// the whole row.
 ///
 /// # Errors
 ///
-/// Returns [`Error::UnusableSchema`] when a generation expression names a
-/// schema `role` holds no `USAGE` on, and an [`Error`] where [`qualified`]
-/// does.
+/// Returns [`Error::SequenceDrawn`] when a gate reads a column the insert
+/// leaves to a sequence, [`Error::UnusableSchema`] when a default or a
+/// generation expression names a schema the role holds no `USAGE` on, and
+/// an [`Error`] where [`qualified`] does.
 fn computed<DB: DatabaseLike>(
     database: &DB,
     table: &DB::Table,
-    role: &DB::Role,
+    statement: Statement<'_>,
+    filling: &Filling<'_, DB::Role>,
+    reads: impl Fn() -> Option<BTreeSet<String>>,
     bound: &str,
-    alias: &str,
 ) -> Result<Option<String>, Error> {
-    let mut generates = false;
-    let mut columns = Vec::new();
-    for column in table.columns(database)? {
-        let name = quote_identifier(&column.stored_column_name());
-        let Some(expression) = column.generation_expression() else {
-            columns.push(name);
-            continue;
-        };
-        if let Some(schema) = unusable_schema(database, expression, role)? {
+    let given = given(database, table, statement)?;
+    let expressed = |expression: &Expr| {
+        if let Some(schema) = unusable_schema(database, expression, filling.role)? {
             return Err(Error::UnusableSchema(schema));
         }
-        generates = true;
-        columns.push(format!("{} AS {name}", qualified(database, expression)?));
+        Ok(qualified(database, expression)?.to_string())
+    };
+    let mut read = Option::<Option<BTreeSet<String>>>::None;
+    let (mut with_defaults, mut with_generated) = (Vec::new(), Vec::new());
+    let (mut defaults, mut generates) = (false, false);
+    for column in table.columns(database)? {
+        let stored = column.stored_column_name();
+        let kept = format!("{}.{}", filling.alias, quote_identifier(&stored));
+        if let Some(expression) = column.generation_expression() {
+            generates = true;
+            with_defaults.push(kept);
+            with_generated.push(expressed(expression)?);
+            continue;
+        }
+        with_generated.push(kept.clone());
+        if given
+            .as_ref()
+            .is_none_or(|given| given.contains(stored.as_ref()))
+        {
+            with_defaults.push(kept);
+        } else if column.identity_generation(database).is_some()
+            || column.drawn_sequences(database).next().is_some()
+        {
+            if read
+                .get_or_insert_with(&reads)
+                .as_ref()
+                .is_none_or(|read| read.contains(stored.as_ref()))
+            {
+                return Err(Error::SequenceDrawn(stored.into_owned()));
+            }
+            with_defaults.push(kept);
+        } else if let Some(expression) = column.default_expression() {
+            defaults = true;
+            with_defaults.push(expressed(expression)?);
+        } else {
+            with_defaults.push(kept);
+        }
     }
-    Ok(generates.then(|| format!("(SELECT {} FROM {bound} AS {alias})", columns.join(", "))))
+    let mut row = bound.to_owned();
+    if defaults {
+        row = filling.row(&with_defaults, &row);
+    }
+    if generates {
+        row = filling.row(&with_generated, &row);
+    }
+    Ok((defaults || generates).then_some(row))
 }
 
 /// `EXPLAIN` of `statement` on `relation`, absent for one that scans no row.
@@ -704,7 +819,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(
-            ResidualGate::row(&database, docs, &row, false).expect("the row binds"),
+            ResidualGate::row(&database, docs, &row, None).expect("the row binds"),
             "(\"1\",\"app\")"
         );
     }
@@ -729,14 +844,74 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let update = Statement::Update {
+            reads: &["id"],
+            sets: &["title"],
+        };
         assert_eq!(
-            ResidualGate::row(&database, notes, &row, true).expect("the row binds"),
+            ResidualGate::row(&database, notes, &row, Some(update)).expect("the row binds"),
             "(\"1\",\"x\",,)"
         );
         assert!(matches!(
-            ResidualGate::row(&database, notes, &row, false),
+            ResidualGate::row(&database, notes, &row, None),
             Err(Error::MissingColumn(column)) if column == "shout"
         ));
+    }
+
+    /// `tickets`, whose `id` an insert omitting it leaves to a sequence,
+    /// written by `app` under `check`.
+    fn tickets(check: &str) -> ParserDB {
+        ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE ROLE app;
+                CREATE TABLE tickets (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    owner TEXT DEFAULT current_user,
+                    body TEXT
+                );
+                GRANT INSERT ON tickets TO app;
+                ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY own ON tickets FOR INSERT WITH CHECK ({check});"
+            ),
+        )
+        .expect("the schema parses")
+    }
+
+    #[test]
+    fn an_inserted_row_binds_only_the_columns_the_insert_gives() {
+        let database = tickets("true");
+        let table = database.tables().next().expect("the table exists");
+        let insert = Statement::Insert { columns: &["body"] };
+        let row: Image = [("body".into(), Some("kept".into()))].into_iter().collect();
+        assert_eq!(
+            ResidualGate::row(&database, table, &row, Some(insert)).expect("the row binds"),
+            "(,,\"kept\")"
+        );
+        assert!(matches!(
+            ResidualGate::row(&database, table, &Image::default(), Some(insert)),
+            Err(Error::MissingColumn(column)) if column == "body"
+        ));
+    }
+
+    #[test]
+    fn a_gate_reading_a_column_the_insert_leaves_to_a_sequence_is_refused() {
+        let insert = |check: &str, columns: &[&str]| {
+            let database = tickets(check);
+            let table = database.tables().next().expect("the table exists");
+            residual(&database, table, Statement::Insert { columns }, "app").map(|_| ())
+        };
+        for check in ["id > 0", "tickets IS NOT NULL"] {
+            assert!(
+                matches!(
+                    insert(check, &["body"]),
+                    Err(Error::SequenceDrawn(column)) if column == "id"
+                ),
+                "{check}"
+            );
+            assert!(insert(check, &["id", "body"]).is_ok(), "{check}");
+        }
+        assert!(insert("owner = current_user", &["body"]).is_ok());
     }
 
     #[test]
