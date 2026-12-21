@@ -134,6 +134,37 @@ pub enum Residual {
         /// The gates.
         gates: Vec<ResidualGate>,
     },
+    /// The write itself, since a `BEFORE` row trigger firing for it may
+    /// assign a column a policy reads on the resulting row.
+    Written(WriteResidual),
+}
+
+/// An `INSERT` or `UPDATE` PostgreSQL runs as the acting role with the
+/// request's settings set, behind a savepoint rolled back after, so that its
+/// `BEFORE` row triggers assign the row its policies check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WriteResidual {
+    /// The statement, binding the row the caller writes as `$1` and, where
+    /// [`WriteResidual::existing`] holds, the existing row as `$2`, each as
+    /// [`ResidualGate::row`] spells it.
+    pub statement: String,
+    /// Whether the statement names its row by the existing row's primary
+    /// key, as an update does.
+    pub existing: bool,
+}
+
+impl WriteResidual {
+    /// The answer once PostgreSQL ran the statement, `written` being how
+    /// many rows it changed or the SQLSTATE it raised.
+    #[must_use]
+    pub fn answer(written: Result<usize, String>) -> Answer {
+        match written {
+            Ok(0) => Answer::Filtered,
+            Ok(_) => Answer::Allowed,
+            Err(sqlstate) => Answer::Raised(sqlstate),
+        }
+    }
 }
 
 impl Residual {
@@ -145,7 +176,8 @@ impl Residual {
     /// # Panics
     ///
     /// Panics when `clauses` answers fewer gates or clauses than
-    /// [`Residual::Gates`] holds.
+    /// [`Residual::Gates`] holds, and for [`Residual::Written`], which
+    /// [`WriteResidual::answer`] answers.
     #[must_use]
     pub fn answer(
         &self,
@@ -158,6 +190,7 @@ impl Residual {
             (Self::Planned(_), Ok(())) => Answer::Raised(INSUFFICIENT_PRIVILEGE.into()),
             (Self::Planned(_) | Self::Gates { .. }, Err(sqlstate)) => Answer::Raised(sqlstate),
             (Self::Gates { gates, .. }, Ok(())) => gated(gates, clauses),
+            (Self::Written(_), _) => panic!("WriteResidual::answer answers a write"),
         }
     }
 }
@@ -347,6 +380,9 @@ pub(crate) fn rendered(
             Residual::Planned,
         ));
     }
+    if rewritten(database, table, statement, &gates)? {
+        return written(database, table, statement, role, &relation, &name).map(Residual::Written);
+    }
     for term in gates
         .iter()
         .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
@@ -417,6 +453,212 @@ pub(crate) fn rendered(
     Ok(Residual::Gates {
         planning,
         gates: residual,
+    })
+}
+
+/// Whether a gate of `gates` on the resulting row of `statement` reads a
+/// column a `BEFORE` row trigger firing for it may assign.
+///
+/// # Errors
+///
+/// Returns an [`Error`] where [`assigned`] does.
+fn rewritten<P>(
+    database: &PgDieselDatabase,
+    table: &PgTable,
+    statement: Statement<'_>,
+    gates: &[RowGate<'_, P>],
+) -> Result<bool, Error> {
+    let resulting = || {
+        gates
+            .iter()
+            .filter(|gate| gate.row() != RowVersion::Existing)
+            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+    };
+    if resulting().next().is_none() {
+        return Ok(false);
+    }
+    let assigned = assigned(database, table, statement)?;
+    Ok(resulting().any(|term| {
+        rewrites(
+            assigned.as_ref(),
+            read_columns(table, term.expression().expression()).as_ref(),
+        )
+    }))
+}
+
+/// The stored names of the columns the `BEFORE` row triggers firing for
+/// `statement` on `table` may assign, with each generated column computed
+/// from one of them, absent where they may assign every column.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the schema cannot answer.
+pub(crate) fn assigned(
+    database: &PgDieselDatabase,
+    table: &PgTable,
+    statement: Statement<'_>,
+) -> Result<Option<BTreeSet<String>>, Error> {
+    let sets;
+    let write = match statement {
+        Statement::Insert { .. } => RowWrite::Insert,
+        Statement::Update { sets: named, .. } if !named.is_empty() => {
+            sets = named
+                .iter()
+                .map(|name| {
+                    table
+                        .column(name, database, IdentifierCase::AsWritten)?
+                        .ok_or_else(|| Error::UnknownColumn((*name).into()))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            RowWrite::Update(&sets)
+        }
+        _ => return Ok(Some(BTreeSet::new())),
+    };
+    let Some(assignments) = table.trigger_assigned_columns(write, database)? else {
+        return Ok(None);
+    };
+    let mut assigned: BTreeSet<String> = assignments
+        .columns()
+        .iter()
+        .map(|column| column.stored_column_name().into_owned())
+        .collect();
+    if assigned.is_empty() {
+        return Ok(Some(assigned));
+    }
+    let mut computed = Vec::new();
+    for column in table.columns(database)? {
+        if column.generation_expression().is_some_and(|expression| {
+            read_columns(table, expression).is_none_or(|read| !read.is_disjoint(&assigned))
+        }) {
+            computed.push(column.stored_column_name().into_owned());
+        }
+    }
+    assigned.extend(computed);
+    Ok(Some(assigned))
+}
+
+/// Whether a term reading `read`, absent for the whole row, reads a column
+/// of `assigned`, absent for every column.
+pub(crate) fn rewrites(
+    assigned: Option<&BTreeSet<String>>,
+    read: Option<&BTreeSet<String>>,
+) -> bool {
+    match (assigned, read) {
+        (Some(assigned), _) if assigned.is_empty() => false,
+        (_, Some(read)) if read.is_empty() => false,
+        (None, _) | (_, None) => true,
+        (Some(assigned), Some(read)) => !assigned.is_disjoint(read),
+    }
+}
+
+/// The write `statement` itself on `relation` under `alias`, as `role`
+/// runs it.
+///
+/// An update names its row by the existing row's primary key, which reads
+/// the key, so it needs a statement that reads some column already, and
+/// with it the `SELECT` policies PostgreSQL applies to a write that reads.
+///
+/// # Errors
+///
+/// Returns [`Error::UnlocatedUpdate`] when an update cannot name its row
+/// that way, and an [`Error`] when the schema cannot answer.
+fn written(
+    database: &PgDieselDatabase,
+    table: &PgTable,
+    statement: Statement<'_>,
+    role: &PgRole,
+    relation: &str,
+    alias: &str,
+) -> Result<WriteResidual, Error> {
+    let Statement::Update { reads, sets } = statement else {
+        return inserted(database, table, statement, relation, alias);
+    };
+    if reads.is_empty() {
+        return Err(Error::UnlocatedUpdate(
+            "the update reads no column, so naming its row would apply SELECT policies".into(),
+        ));
+    }
+    let bound = |position: u8, column: &str| format!("(CAST(${position} AS {relation})).{column}");
+    let held = table.privileges(role, database)?;
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for column in table.primary_key_columns(database)? {
+        let stored = column.stored_column_name();
+        if !held.select.on_column(column) {
+            return Err(Error::UnlocatedUpdate(format!(
+                "the role cannot read key column `{stored}`"
+            )));
+        }
+        let quoted = quote_identifier(&stored);
+        values.push(bound(2, &quoted));
+        names.push(format!("{alias}.{quoted}"));
+    }
+    if names.is_empty() {
+        return Err(Error::UnlocatedUpdate(
+            "the table has no primary key".into(),
+        ));
+    }
+    let assignments = sets
+        .iter()
+        .map(|name| {
+            let column = table
+                .column(name, database, IdentifierCase::AsWritten)?
+                .ok_or_else(|| Error::UnknownColumn((*name).into()))?;
+            let quoted = quote_identifier(&column.stored_column_name());
+            Ok(format!("{quoted} = {}", bound(1, &quoted)))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(WriteResidual {
+        statement: format!(
+            "UPDATE {relation} AS {alias} SET {} WHERE ({}) = ({})",
+            assignments.join(", "),
+            names.join(", "),
+            values.join(", ")
+        ),
+        existing: true,
+    })
+}
+
+/// The insert `statement` itself on `relation` under `alias`.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the schema cannot answer or the statement
+/// names a column the table does not have.
+fn inserted(
+    database: &PgDieselDatabase,
+    table: &PgTable,
+    statement: Statement<'_>,
+    relation: &str,
+    alias: &str,
+) -> Result<WriteResidual, Error> {
+    let given = given(database, table, statement)?;
+    let columns: Vec<String> = table
+        .columns(database)?
+        .map(|column| column.stored_column_name())
+        .filter(|stored| {
+            given
+                .as_ref()
+                .is_some_and(|given| given.contains(stored.as_ref()))
+        })
+        .map(|stored| quote_identifier(&stored))
+        .collect();
+    let statement = if columns.is_empty() {
+        format!("INSERT INTO {relation} DEFAULT VALUES")
+    } else {
+        let read: Vec<String> = columns
+            .iter()
+            .map(|column| format!("{alias}.{column}"))
+            .collect();
+        format!(
+            "INSERT INTO {relation} ({}) SELECT {} FROM (SELECT (CAST($1 AS {relation})).*) AS {alias}",
+            columns.join(", "),
+            read.join(", ")
+        )
+    };
+    Ok(WriteResidual {
+        statement,
+        existing: false,
     })
 }
 

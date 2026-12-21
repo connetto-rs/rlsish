@@ -9,7 +9,7 @@ use crate::{
     Answer, Error, Request, ResidualGate, Statement,
     judge::parse,
     reads::{SettingRead, setting_read, split_settings},
-    residual::{Residual, gated, rendered},
+    residual::{Residual, WriteResidual, gated, rendered},
 };
 
 /// The alias of the watcher list in a set statement.
@@ -30,6 +30,9 @@ pub enum SetResidual {
     Planned(String),
     /// These gates, asked once per group of watchers.
     Gates(SetGates),
+    /// The write itself, run once per watcher as
+    /// [`Residual::Written`] is.
+    Written(WriteResidual),
 }
 
 /// The gates of a [`SetResidual`] and how its watchers group.
@@ -249,6 +252,7 @@ pub fn set_residual(
         Residual::Exempt => SetResidual::Exempt,
         Residual::Raised(sqlstate) => SetResidual::Raised(sqlstate),
         Residual::Planned(planning) => SetResidual::Planned(planning),
+        Residual::Written(write) => SetResidual::Written(write),
         Residual::Gates { planning, gates } => SetResidual::Gates(SetGates {
             shared: shared.map(|shared| shared.into_iter().collect()),
             columns,

@@ -29,6 +29,6 @@ pub use image::{Image, ImageRow, Row};
 pub use judge::{Answer, Judge, RequestJudge, Statement, judge};
 pub use reads::{Read, Reads, Settings, Term, reads, term};
 pub use request::Request;
-pub use residual::{Combination, Residual, ResidualGate, residual};
+pub use residual::{Combination, Residual, ResidualGate, WriteResidual, residual};
 pub use rule::{Rule, read_rule};
 pub use set::{SetGates, SetResidual, set_residual};

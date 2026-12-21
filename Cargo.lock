@@ -895,7 +895,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#9509c222bca34ffb1d9ed45b2434cf5831582c55"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5016c9b891ab8bd8a5288ea0bb720bd7bb953e86"
 dependencies = [
  "diesel",
  "libc",
@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#9509c222bca34ffb1d9ed45b2434cf5831582c55"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5016c9b891ab8bd8a5288ea0bb720bd7bb953e86"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -923,7 +923,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#9509c222bca34ffb1d9ed45b2434cf5831582c55"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5016c9b891ab8bd8a5288ea0bb720bd7bb953e86"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1343,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#253d316ce81265fad267a8b081c675fbc4845cc6"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#bae5f09e7a75bf61836181d01db473757edec022"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -1369,7 +1369,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#57cd9f3c96c3b95a5c2189ec14e57b95e7a1b0c6"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#6fdf4bda14299c24d69c4a7abfa86b7244e4e3da"
 dependencies = [
  "bigdecimal",
  "jiff 0.2.46",
@@ -1392,7 +1392,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.3.0"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#43091f4251e7c47e3e468f9224c2b563c93e31e9"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#d4ab31154b27485d7b27263c688a20d27ff58b70"
 dependencies = [
  "recursive",
  "seahash",
@@ -1406,7 +1406,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#ff7511158b77c56695ebc43af1d2fd574c1864e9"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#c6a97d31ad6239d746a77189ed480a1b61dc57e5"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",

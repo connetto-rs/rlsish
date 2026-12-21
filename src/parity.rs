@@ -36,6 +36,7 @@ use sql_traits::{
 
 use crate::{
     Answer, Image, Reads, Request, Residual, ResidualGate, SetGates, SetResidual, Statement,
+    WriteResidual,
     judge::{INFINITE_RECURSION, INSUFFICIENT_PRIVILEGE},
     reads,
 };
@@ -370,6 +371,68 @@ impl Target<'_> {
             image_of(self.resulting.as_ref())?,
         ])
     }
+
+    /// The existing and the resulting row of `images` as `residual` of
+    /// `statement` binds them, a write residual binding the row the write
+    /// hands its triggers, since it runs them itself.
+    fn literals(
+        &self,
+        connection: &mut PgConnection,
+        schema: &PgDieselDatabase,
+        table: &PgTable,
+        statement: Statement<'_>,
+        residual: &Residual,
+        [existing, resulting]: [Option<&Image>; 2],
+    ) -> Result<[Option<String>; 2], ParityError> {
+        let literal = |image: Option<&Image>, written| {
+            image
+                .map(|image| ResidualGate::row(schema, table, image, written))
+                .transpose()
+        };
+        let handed = match residual {
+            Residual::Written(_) => self.handed(connection, schema, table)?,
+            _ => None,
+        };
+        Ok([
+            literal(existing, None)?,
+            literal(handed.as_ref().or(resulting), Some(statement))?,
+        ])
+    }
+
+    /// The row the write hands its `BEFORE` row triggers, the insert's values
+    /// or the existing row with the update's assignments, absent for a
+    /// statement that writes no row.
+    fn handed(
+        &self,
+        connection: &mut PgConnection,
+        schema: &PgDieselDatabase,
+        table: &PgTable,
+    ) -> Result<Option<Image>, ParityError> {
+        let Some(write) = self.write else {
+            return Ok(None);
+        };
+        let row = match (write.shape, &self.existing) {
+            (Shape::Insert, _) => write.row.clone(),
+            (Shape::Update | Shape::UpdateWithoutWhere, Some(Value::Object(existing))) => {
+                let mut row: BTreeMap<String, Value> = existing.clone().into_iter().collect();
+                row.extend(write.set.clone());
+                row
+            }
+            _ => return Ok(None),
+        };
+        let columns: Vec<String> = table
+            .columns(schema)
+            .map_err(crate::Error::from)?
+            .map(|column| column.stored_column_name().into_owned())
+            .collect();
+        let row = Value::Object(row.into_iter().collect());
+        Ok(Some(image(
+            connection,
+            &identifier(&self.table.name),
+            &columns,
+            &row,
+        )?))
+    }
 }
 
 /// The columns a target's statement reads, sets and inserts.
@@ -633,16 +696,18 @@ impl Run<'_, '_> {
             Ok(local) => local,
             Err(error) => return Ok(Verdict::Failed(error.to_string())),
         };
-        let residual = crate::residual(self.schema, table, statement, &caller.role)?;
-        let literal = |image: Option<&Image>, written| {
-            image
-                .map(|image| ResidualGate::row(self.schema, table, image, written))
-                .transpose()
+        let residual = match crate::residual(self.schema, table, statement, &caller.role) {
+            Ok(residual) => residual,
+            Err(error) => return Ok(Verdict::Failed(error.to_string())),
         };
-        let rows = [
-            literal(existing.as_ref(), None)?,
-            literal(resulting.as_ref(), Some(statement))?,
-        ];
+        let rows = target.literals(
+            self.connection,
+            self.schema,
+            table,
+            statement,
+            &residual,
+            [existing.as_ref(), resulting.as_ref()],
+        )?;
         let Some(Answered {
             answer: postgres,
             messages,
@@ -1246,6 +1311,24 @@ fn postgres_answer(
         }
         Residual::Planned(planning) => (Some(planning), &[]),
         Residual::Gates { planning, gates } => (planning.as_deref(), gates),
+        Residual::Written(write) => {
+            let [existing, Some(resulting)] = rows else {
+                return Ok(None);
+            };
+            // The write is SQL rlsish renders from the schema at runtime.
+            let query = diesel::sql_query(&write.statement).bind::<Text, _>(resulting);
+            let written = match (write.existing, existing) {
+                (false, _) => guarded(session, |session| query.execute(session))?,
+                (true, Some(existing)) => guarded(session, |session| {
+                    query.bind::<Text, _>(existing).execute(session)
+                })?,
+                (true, None) => return Ok(None),
+            };
+            return Ok(Some(Answered {
+                answer: WriteResidual::answer(written.map_err(&mut noted)),
+                messages,
+            }));
+        }
     };
     let mut bound = Vec::with_capacity(gates.len());
     for gate in gates {

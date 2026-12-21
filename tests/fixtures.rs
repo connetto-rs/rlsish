@@ -16,7 +16,7 @@ use diesel::{
 };
 use pg_diesel::test_support::Lease;
 use rlsish::{
-    Answer, Image, Residual, ResidualGate, Statement,
+    Answer, Image, Request, Residual, ResidualGate, Statement, WriteResidual,
     parity::{ParityError, Probe, flips, replay, sets, sweep, swept_schema},
     residual,
 };
@@ -402,6 +402,251 @@ fn an_update_is_gated_on_the_generated_columns_postgresql_computes() {
             assert_eq!(answer, outcome(written), "{check} setting {title}");
         }
     }
+}
+
+const COPYING: &str = "CREATE ROLE rlsish_writer;
+    CREATE ROLE rlsish_copier BYPASSRLS;
+    CREATE SCHEMA crm;
+    SET search_path = crm;
+    CREATE TABLE resources (
+        id INT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        hidden BOOLEAN NOT NULL DEFAULT false,
+        parent_id INT,
+        parent_kind TEXT,
+        archived_at TIMESTAMPTZ,
+        UNIQUE (id, kind),
+        FOREIGN KEY (parent_id, parent_kind) REFERENCES resources (id, kind)
+    );
+    CREATE FUNCTION stamp_archived_at() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.archived_at IS NOT NULL THEN
+            NEW.archived_at := now();
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE FUNCTION copy_parent_kind() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp AS $$
+    BEGIN
+        SELECT parent.kind INTO NEW.parent_kind
+            FROM crm.resources parent WHERE parent.id = NEW.parent_id;
+        RETURN NEW;
+    END $$;
+    ALTER FUNCTION copy_parent_kind() OWNER TO rlsish_copier;
+    GRANT USAGE ON SCHEMA crm TO rlsish_writer, rlsish_copier;
+    GRANT SELECT ON resources TO rlsish_copier;
+    GRANT SELECT, INSERT ON resources TO rlsish_writer;
+    CREATE TRIGGER stamp BEFORE INSERT ON resources
+        FOR EACH ROW EXECUTE FUNCTION stamp_archived_at();
+    CREATE TRIGGER copy BEFORE INSERT ON resources
+        FOR EACH ROW EXECUTE FUNCTION copy_parent_kind();
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE resources FORCE ROW LEVEL SECURITY;
+    CREATE POLICY readable ON resources FOR SELECT USING (NOT hidden);
+    CREATE POLICY creatable ON resources FOR INSERT
+        WITH CHECK (archived_at IS NULL AND parent_kind = 'folder');";
+
+const STAMPING: &str = "CREATE ROLE rlsish_writer;
+    CREATE SCHEMA crm;
+    SET search_path = crm;
+    CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT);
+    CREATE FUNCTION stamp_owner() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.owner := current_setting('app.user');
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER stamp BEFORE UPDATE OF body ON notes
+        FOR EACH ROW EXECUTE FUNCTION stamp_owner();
+    GRANT USAGE ON SCHEMA crm TO rlsish_writer;
+    GRANT SELECT, UPDATE ON notes TO rlsish_writer;
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY readable ON notes FOR SELECT USING (true);
+    CREATE POLICY writable ON notes FOR UPDATE USING (true)
+        WITH CHECK (owner = current_setting('app.user'));";
+
+/// The SQLSTATE of `written`, which an error other than PostgreSQL's
+/// refusal leaves `Err`.
+fn refusal(written: Result<usize, DieselError>) -> Result<Result<usize, String>, DieselError> {
+    match written {
+        Ok(count) => Ok(Ok(count)),
+        Err(DieselError::DatabaseError(_, information)) => Ok(Err(information
+            .sqlstate()
+            .map(|state| state.as_str().to_owned())
+            .expect("PostgreSQL names the SQLSTATE"))),
+        Err(error) => Err(error),
+    }
+}
+
+/// What PostgreSQL answers for `write` acting as `rlsish_writer`, the
+/// existing and the resulting row bound as `rows`.
+fn written(
+    session: &mut PgConnection,
+    write: &WriteResidual,
+    rows: [Option<&str>; 2],
+) -> Result<Answer, DieselError> {
+    let resulting = rows[1].expect("the resulting row is bound");
+    // The write is SQL rlsish renders from the schema at runtime.
+    let query = diesel::sql_query(&write.statement).bind::<Text, _>(resulting);
+    let count = as_writer(session, |session| {
+        if write.existing {
+            query
+                .bind::<Text, _>(rows[0].expect("the existing row is bound"))
+                .execute(session)
+        } else {
+            query.execute(session)
+        }
+    });
+    Ok(WriteResidual::answer(refusal(count)?))
+}
+
+#[test]
+fn an_insert_is_gated_on_the_row_its_before_triggers_leave() {
+    let mut database = Database::create(
+        "copying",
+        COPYING,
+        "INSERT INTO crm.resources (id, kind, hidden)
+            VALUES (1, 'folder', false), (2, 'folder', true), (3, 'project', false)",
+    );
+    let parsed = common::catalog(&mut database.connection, &database.name);
+    let table = parsed.tables().next().expect("the table exists");
+    let deployment =
+        Deployment::new("rlsish_writer", ["rlsish_writer"], vec![]).expect("the deployment");
+    let request = Request {
+        role: "rlsish_writer".into(),
+        settings: std::collections::BTreeMap::new(),
+    };
+    let columns = ["id", "kind", "parent_id", "parent_kind", "archived_at"];
+    let insert = Statement::Insert { columns: &columns };
+    let Residual::Written(write) =
+        residual(&parsed, table, insert, "rlsish_writer").expect("the residual")
+    else {
+        panic!("a policy reads columns the triggers assign, so the insert answers");
+    };
+    let mut session = session(&database.address).expect("connecting");
+    for (parent, kind, archived) in [
+        (Some("1"), None, None),
+        (Some("1"), Some("project"), None),
+        (Some("2"), Some("folder"), None),
+        (Some("3"), Some("folder"), None),
+        (Some("1"), Some("folder"), Some("2020-01-01 00:00:00+00")),
+        (None, Some("folder"), None),
+    ] {
+        let case = format!("parent {parent:?} handed {kind:?} archived {archived:?}");
+        let image: Image = [
+            ("id", Some("10")),
+            ("kind", Some("project")),
+            ("parent_id", parent),
+            ("parent_kind", kind),
+            ("archived_at", archived),
+        ]
+        .into_iter()
+        .map(|(column, value)| (column.to_owned(), value.map(str::to_owned)))
+        .collect();
+        let local = rlsish::judge(
+            &parsed,
+            &deployment,
+            table,
+            insert,
+            &request,
+            None,
+            Some(&image),
+        )
+        .expect("the judge answers");
+        assert_eq!(local, Answer::Undecided, "{case}");
+        let resulting =
+            ResidualGate::row(&parsed, table, &image, Some(insert)).expect("the row binds");
+        let answer = written(&mut session, &write, [None, Some(&resulting)])
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        let literal = |value: Option<&str>| {
+            value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"))
+        };
+        let insert = format!(
+            "INSERT INTO crm.resources (id, kind, parent_id, parent_kind, archived_at)
+                VALUES (10, 'project', {}, {}, {})",
+            literal(parent),
+            literal(kind),
+            literal(archived)
+        );
+        let actual = as_writer(&mut session, |session| {
+            diesel::sql_query(&insert).execute(session)
+        });
+        assert_eq!(
+            answer,
+            WriteResidual::answer(refusal(actual).expect("the insert runs")),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_update_is_gated_on_the_row_its_firing_before_triggers_leave() {
+    let mut database = Database::create(
+        "stamping",
+        STAMPING,
+        "INSERT INTO crm.notes (id, owner, title, body) VALUES (1, 'bob', 'x', 'seed')",
+    );
+    let parsed = common::catalog(&mut database.connection, &database.name);
+    let table = parsed.tables().next().expect("the table exists");
+    let image = |title: &str, body: &str| -> Image {
+        [
+            ("id", "1"),
+            ("owner", "bob"),
+            ("title", title),
+            ("body", body),
+        ]
+        .into_iter()
+        .map(|(column, value)| (column.to_owned(), Some(value.to_owned())))
+        .collect()
+    };
+    let existing =
+        ResidualGate::row(&parsed, table, &image("x", "seed"), None).expect("the row binds");
+    let mut session = session(&database.address).expect("connecting");
+    for set in ["body", "title"] {
+        let update = Statement::Update {
+            reads: &["id"],
+            sets: &[set],
+        };
+        let handed = if set == "body" {
+            image("x", "y")
+        } else {
+            image("y", "seed")
+        };
+        let resulting =
+            ResidualGate::row(&parsed, table, &handed, Some(update)).expect("the row binds");
+        let rows = [Some(existing.as_str()), Some(resulting.as_str())];
+        let answer = match residual(&parsed, table, update, "rlsish_writer").expect("the residual")
+        {
+            Residual::Written(write) => {
+                assert_eq!(set, "body", "only the update of body fires the trigger");
+                written(&mut session, &write, rows)
+            }
+            gates => {
+                assert_eq!(set, "title", "the update of body fires the trigger");
+                gated(&mut session, &gates, rows)
+            }
+        }
+        .unwrap_or_else(|error| panic!("setting {set}: {error}"));
+        let actual = as_writer(&mut session, |session| {
+            diesel::sql_query(format!("UPDATE crm.notes SET {set} = 'y' WHERE id = 1"))
+                .execute(session)
+        });
+        assert_eq!(
+            answer,
+            WriteResidual::answer(refusal(actual).expect("the update runs")),
+            "setting {set}"
+        );
+    }
+    let unread = Statement::Update {
+        reads: &[],
+        sets: &["body"],
+    };
+    assert!(
+        matches!(
+            residual(&parsed, table, unread, "rlsish_writer"),
+            Err(rlsish::Error::UnlocatedUpdate(_))
+        ),
+        "an update reading no column cannot name its row without SELECT policies"
+    );
 }
 
 #[test]

@@ -77,6 +77,11 @@ pub enum Error {
     /// PostgreSQL draws only as it writes the row.
     #[error("the residual reads column `{0}`, which the insert leaves to a sequence")]
     SequenceDrawn(String),
+    /// A gate reads a column a `BEFORE` row trigger of an update may assign,
+    /// so PostgreSQL answers by running the update, which cannot name its
+    /// row for this reason.
+    #[error("the residual update cannot name its row: {0}")]
+    UnlocatedUpdate(String),
     /// A [`Judge`](crate::Judge) is asked for a request acting as another
     /// role than the one it was prepared for.
     #[error("the judge is prepared for role `{prepared}`, not `{requested}`")]
