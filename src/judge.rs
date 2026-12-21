@@ -31,7 +31,11 @@ use pg_diesel::{
     models::PgRole,
 };
 
-use crate::{Error, Image, ImageRow, Request, Row, image::ImageColumn};
+use crate::{
+    Error, Image, ImageRow, Request, Row,
+    image::ImageColumn,
+    residual::{assigned, rewrites},
+};
 
 pub(crate) const INSUFFICIENT_PRIVILEGE: &str = "42501";
 pub(crate) const INFINITE_RECURSION: &str = "42P17";
@@ -207,6 +211,9 @@ struct Gate {
     row: RowVersion,
     predicate: Expr,
     read: Option<BTreeSet<String>>,
+    /// Whether the gate reads a column a `BEFORE` row trigger may assign,
+    /// which the image the caller hands holds before the trigger runs.
+    rewritten: bool,
 }
 
 impl<'db> Judge<'db> {
@@ -236,14 +243,22 @@ impl<'db> Judge<'db> {
                 Prepared::Settled(Answer::Raised(INFINITE_RECURSION.into()))
             }
             RowSecurity::Gated(gates) => {
+                let assigned = if gates.iter().any(|gate| gate.row() != RowVersion::Existing) {
+                    assigned(database, table, statement)?
+                } else {
+                    Some(BTreeSet::new())
+                };
                 let gates: Vec<Gate> = gates
                     .iter()
                     .map(|gate| {
                         let predicate = parse(&predicate(gate))?;
+                        let read = read_columns(table, &predicate);
                         Ok(Gate {
                             failure: gate.failure(),
                             row: gate.row(),
-                            read: read_columns(table, &predicate),
+                            rewritten: gate.row() != RowVersion::Existing
+                                && rewrites(assigned.as_ref(), read.as_ref()),
+                            read,
                             predicate,
                         })
                     })
@@ -340,6 +355,9 @@ impl<'db> Judge<'db> {
 
     /// Compiles a gate after reading its request values.
     fn compile_gate(&self, gate: &Gate, request: &Request) -> Result<Option<CompiledGate>, Error> {
+        if gate.rewritten {
+            return Ok(None);
+        }
         let Some(table_id) = self
             .database
             .table_id(self.table)
@@ -520,8 +538,16 @@ impl<'db> RequestJudge<'_, 'db> {
                 .enumerate()
                 .filter(|(_, gate)| gate.failure == failure)
             {
-                let row = image(gate, existing, resulting)?;
-                let truth = self.gate_truth(gated, index, row, &memo, vm)?;
+                // The triggers run before the gate, and may raise first.
+                let truth = if gate.rewritten {
+                    ExpressionTruth {
+                        outcomes: Outcomes::ANY,
+                        raising: Raising::Sometimes,
+                    }
+                } else {
+                    let row = image(gate, existing, resulting)?;
+                    self.gate_truth(gated, index, row, &memo, vm)?
+                };
                 calm &= truth.raising == Raising::Never;
                 rejected |= !truth.outcomes.truth;
                 open |= truth.outcomes != Outcomes::TRUE;
